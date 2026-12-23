@@ -13,7 +13,24 @@ This package contains the full data pipeline:
   and persisted to disk for reproducible transforms.
 """
 
-from data.handler import DataHandler, CompactArrayEncoder
-from data.prepper import DataPrepper
-from data.dataset import SequenceDataset, CustomDataset, EventBalancedSampler
-from data.scaler import Scaler
+from importlib import import_module
+
+# Synthetic CPU checks must not load unrelated source readers.
+_EXPORTS = {
+    "DataHandler": "data.handler",
+    "CompactArrayEncoder": "data.handler",
+    "DataPrepper": "data.prepper",
+    "SequenceDataset": "data.dataset",
+    "CustomDataset": "data.dataset",
+    "EventBalancedSampler": "data.dataset",
+    "Scaler": "data.scaler",
+}
+__all__ = tuple(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
