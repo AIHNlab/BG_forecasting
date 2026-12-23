@@ -28,6 +28,18 @@ class Metrics:
         self.alarms = np.zeros(3)
 
     def add(self, batch, prediction, logits=None):
+        # Broadcasting and zip must never silently change forecast support.
+        future = batch["future"]
+        if (future.ndim != 2 or future.shape[1] != 24 or prediction.shape != future.shape
+                or any(isinstance(batch[key], (str, bytes)) or len(batch[key]) != len(future)
+                       for key in ("cohort", "person"))):
+            raise ValueError("Misaligned forecast batch")
+        if logits is not None:
+            if (not isinstance(logits, (list, tuple)) or len(logits) != 2
+                    or any(x.ndim == 0 or x.size(0) != len(future) or x.numel() != len(future)
+                           for x in logits)):
+                raise ValueError("Misaligned alarm batch")
+            high, low = [alarm_losses(x, future, high=i == 0) for i, x in enumerate(logits)]
         columns = [h - 1 for h in HORIZONS]
         y = batch["future"][:, columns].double()
         pred = prediction[:, columns].double()
@@ -39,8 +51,6 @@ class Metrics:
         for key, row in zip(zip(batch["cohort"], batch["person"]), values):
             self.rows[key] += row
         if logits is not None:
-            high, low = [alarm_losses(x, batch["future"], high=i == 0)
-                         for i, x in enumerate(logits)]
             self.alarms += (high.sum().item(), low.sum().item(), high.numel())
 
     def report(self, expected):

@@ -31,6 +31,29 @@ def pairs(data, size=12, reverse=False, error=2., adapter=True):
         yield batch, pred
 
 
+class MetricBatchTests(unittest.TestCase):
+    def test_mismatched_batches_cannot_change_state(self):
+        y = torch.zeros(2, 24)
+        p = torch.ones_like(y)
+        b = dict(cohort=["x", "x"], person=["a", "b"], future=y)
+        m = Metrics()
+        m.add(b, p, (torch.zeros(2), torch.zeros(2, 1)))
+        before = m.report(["x"])
+        for change, pred, alarms in [
+            ({}, p[:1], None), ({"future": y[:1]}, p, None),
+            ({"person": ["a"]}, p, None), ({"cohort": ["x"] * 3}, p, None),
+            ({"person": "ab"}, p, None), ({}, p.unsqueeze(-1), None),
+            ({}, p, (torch.ones(1), torch.ones(2))),
+            ({}, p, (torch.ones(1, 2), torch.ones(2))),
+            ({}, p, (torch.ones(2),)),
+        ]:
+            with self.assertRaises(ValueError):
+                m.add({**b, **change}, pred, alarms)
+            self.assertEqual(m.report(["x"]), before)
+        m.add(dict(cohort=["x"], person=["c"], future=y[:1]), p[:1])
+        self.assertEqual(m.report(["x"])["cohorts"]["x"]["windows"], [3, 3, 3])
+
+
 class OriginTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
