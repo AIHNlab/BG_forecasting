@@ -5,7 +5,6 @@ from .layers.Transformer_EncDec import Encoder, EncoderLayer
 from .layers.SelfAttention_Family import FullAttention, AttentionLayer, FullAttentionCompletelyRemoveMissing
 from .layers.Embed import DataEmbedding_inverted
 import numpy as np
-import matplotlib.pyplot as plt
 import random
 
 class PeriodicityReshape(nn.Module):
@@ -190,18 +189,54 @@ class EncoderModel(nn.Module):
             "bmi": nn.Linear(1, configs.d_model)
         })
 
+        # Only the native-input path declares training support. Old checkpoints
+        # retain the original parameter names, initialization and treatment behavior.
+        support = getattr(configs, "clinical_training_tokens", None)
+        self.clinical_support = None if support is None else frozenset(support)
+        # Without modality identity, simultaneous masked patches at the
+        # same time have identical embeddings and reconstruction outputs.
+        self.channel_tokens = None
+        if getattr(configs, "channel_tokens", False):
+            self.channel_tokens = nn.Parameter(torch.empty(self.n_features, 1, self.d_model))
+            nn.init.normal_(self.channel_tokens, std=.02)
+        if support is not None:
+            for name in ("no_known_diabetes", "diabetes_unspecified", "injections",
+                         "insulin_unspecified", "pump_unspecified"):
+                self.categorical_tokens[name] = nn.Parameter(torch.randn(1, 1, self.d_model))
+
+    def _clinical_token(self, field, value):
+        unknown = f"unknown_{field}"
+        if self.clinical_support is None:
+            # Legacy SequenceDataset never forwarded treatment.
+            if field == "insulin_treatment":
+                return self.categorical_tokens[unknown]
+            return self.categorical_tokens.get(value, self.categorical_tokens[unknown])
+        candidates = [value]
+        if field == "insulin_treatment":
+            if value in ("open_loop", "closed_loop", "hybrid_closed_loop"):
+                candidates.append("pump_unspecified")
+            if value in ("injections", "pump_unspecified", "open_loop",
+                         "closed_loop", "hybrid_closed_loop"):
+                candidates.append("insulin_unspecified")
+        if field == "diagnosis_type" and value in ("type1", "type2"):
+            candidates.append("diabetes_unspecified")
+        for candidate in candidates + [unknown]:
+            if candidate in self.clinical_support:
+                return self.categorical_tokens[candidate]
+        return torch.zeros_like(self.categorical_tokens[unknown])
+
     def embed_metadata(self, metadata, batch_size):
         # Define metadata types and their corresponding unknown token names
         metadata_types = ["diagnosis_type", "biological_sex", "insulin_treatment"]
         numerical_types = ["age", "bmi"]
         # Check if metadata is provided
-        if metadata is None:
+        if metadata is None or not self.include_metadata:
             # If no metadata, use all unknown tokens expanded to batch size
-            all_tokens = [self.categorical_tokens[f"unknown_{mtype}"].expand(batch_size, 1, self.d_model) 
+            all_tokens = [self._clinical_token(mtype, f"unknown_{mtype}").expand(batch_size, 1, self.d_model)
                         for mtype in metadata_types]
             # Add zeros for numerical values
             # Add unknown tokens for numerical values
-            all_tokens.extend([self.categorical_tokens[f"unknown_{ntype}"].expand(batch_size, 1, self.d_model)
+            all_tokens.extend([self._clinical_token(ntype, f"unknown_{ntype}").expand(batch_size, 1, self.d_model)
                             for ntype in numerical_types])
             return torch.cat(all_tokens, dim=1)
         
@@ -210,10 +245,10 @@ class EncoderModel(nn.Module):
         # Process each metadata type
         for mtype in metadata_types:
             if mtype in metadata:
-                type_tokens = torch.cat([self.categorical_tokens.get(value, self.categorical_tokens[f"unknown_{mtype}"])
+                type_tokens = torch.cat([self._clinical_token(mtype, value)
                     for value in metadata[mtype]], dim=0)
             else:
-                type_tokens = self.categorical_tokens[f"unknown_{mtype}"].expand(batch_size, 1, self.d_model)
+                type_tokens = self._clinical_token(mtype, f"unknown_{mtype}").expand(batch_size, 1, self.d_model)
             
             all_tokens.append(type_tokens)
 
@@ -221,17 +256,20 @@ class EncoderModel(nn.Module):
         for ntype in numerical_types:
             if ntype in metadata:
                 # Get numerical values and convert to tensor
-                values = metadata[ntype].view(batch_size, 1)
+                values = metadata[ntype].view(batch_size, 1).to(self.numerical_embeddings[ntype].weight)
                 
                 # Create a mask for -1 values (treat as unknown)
-                is_unknown = (values == -1)
+                is_unknown = (values == -1) | ~torch.isfinite(values)
+                if self.clinical_support is not None and ntype not in self.clinical_support:
+                    is_unknown = torch.ones_like(is_unknown)
+                values = values.masked_fill(is_unknown, 0.)
                 
                 # For non-unknown values, apply linear embedding
                 embedded_values = self.numerical_embeddings[ntype](values)
                 embedded_values = embedded_values.view(batch_size, 1, self.d_model)
                 
                 # Replace embeddings for -1 values with unknown token
-                unknown_token = self.categorical_tokens[f"unknown_{ntype}"].expand(batch_size, 1, self.d_model)
+                unknown_token = self._clinical_token(ntype, f"unknown_{ntype}").expand(batch_size, 1, self.d_model)
                 embedded_values = torch.where(
                     is_unknown.unsqueeze(-1).expand(-1, -1, self.d_model),
                     unknown_token,
@@ -241,7 +279,7 @@ class EncoderModel(nn.Module):
                 all_tokens.append(embedded_values)
             else:
                 # Use unknown token if missing
-                all_tokens.append(self.categorical_tokens[f"unknown_{ntype}"].expand(batch_size, 1, self.d_model))
+                all_tokens.append(self._clinical_token(ntype, f"unknown_{ntype}").expand(batch_size, 1, self.d_model))
         
         # Concatenate all token types together
         return torch.cat(all_tokens, dim=1)
@@ -263,6 +301,8 @@ class EncoderModel(nn.Module):
         encoded_parts = [self.positional_encoding(part) for part in enc_out_parts]
 
         # Combine the parts back together
+        if self.channel_tokens is not None:
+            encoded_parts = [part + self.channel_tokens[i] for i, part in enumerate(encoded_parts)]
         enc_out = torch.cat(encoded_parts, dim=1)
 
         # Embed metadata
@@ -300,8 +340,11 @@ class Model(nn.Module):
         #self.mask_token = torch.zeros(1, 1, configs.d_model)    # Initialize with zeros
         self.encoder_model = EncoderModel(configs)
         self.reconstruction_projector = ReconstructionHead(configs.d_model, self.pred_len)
-        self.variance_projector = ForecastHead(configs.d_model, configs.forecast_steps)
-        self.mean_projector = ForecastHead(configs.d_model, configs.forecast_steps)
+        # Existing experiment configurations and checkpoints use six outputs.
+        self.gaussian_forecast = getattr(configs, "gaussian_forecast", True)
+        if self.gaussian_forecast:
+            self.variance_projector = ForecastHead(configs.d_model, configs.forecast_steps)
+            self.mean_projector = ForecastHead(configs.d_model, configs.forecast_steps)
         self.forecast_projector = ForecastHead(configs.d_model, configs.forecast_steps)
 
         self.hyperglycemia_projector = AlarmHead(configs.d_model, -1)
@@ -375,8 +418,9 @@ class Model(nn.Module):
         else:
             dec_out_reconstruction = self.reconstruction_projector(detached_enc_out, N)
         dec_out_forecast = self.forecast_projector(enc_out, -3)
-        dec_out_mean = self.mean_projector(detached_enc_out, -3)
-        dec_out_variance = self.variance_projector(detached_enc_out, -3)
+        if self.gaussian_forecast:
+            dec_out_mean = self.mean_projector(detached_enc_out, -3)
+            dec_out_variance = self.variance_projector(detached_enc_out, -3)
         dec_out_hyperglycemia = self.hyperglycemia_projector(enc_out, N)
         dec_out_hypoglycemia = self.hypoglycemia_projector(enc_out, N)
 
@@ -385,13 +429,16 @@ class Model(nn.Module):
             dec_out_reconstruction = dec_out_reconstruction + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
             dec_out_forecast = dec_out_forecast * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
             dec_out_forecast = dec_out_forecast + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-            dec_out_mean = dec_out_mean * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-            dec_out_mean = dec_out_mean + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-            dec_out_variance = dec_out_variance * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
-            dec_out_variance = dec_out_variance + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+            if self.gaussian_forecast:
+                dec_out_mean = dec_out_mean * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+                dec_out_mean = dec_out_mean + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+                dec_out_variance = dec_out_variance * (stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
+                dec_out_variance = dec_out_variance + (means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1))
         #if random.randint(1, 100) == 1:
         #if self.iter_count % 5000 == 0:
         #    self.plot_attention(x_enc, enc_out, attns, dec_out_reconstruction)
+        if not self.gaussian_forecast:
+            return dec_out_reconstruction, dec_out_forecast, dec_out_hyperglycemia, dec_out_hypoglycemia
         return dec_out_reconstruction, dec_out_forecast, dec_out_mean, dec_out_variance, dec_out_hyperglycemia, dec_out_hypoglycemia
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None,return_variance=False, metadata=None):
@@ -430,6 +477,7 @@ class Model(nn.Module):
         input_data_with_nan = np.where(input_data == -9, np.nan, input_data)
         input_data_cleaned= np.where(input_data_with_nan == -6, np.nan, input_data)
         # Now plot all in subplots
+        import matplotlib.pyplot as plt
         plt.figure(figsize=(20, 12))
         # Determine the common color scale range
         #vmin = np.nanmin(input_data_with_nan)
