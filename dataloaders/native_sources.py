@@ -54,9 +54,8 @@ def _tidepool(path, sap):
                 raise ValueError("Extended bolus requires a positive duration in ms")
             extra = raw.loc[mask, ["time", "extended"]].rename(
                 columns={"time": "timestamp", "extended": "bolus"})
-            start = pd.to_datetime(extra["timestamp"], format="mixed")
-            extra["available_at"] = start + pd.to_timedelta(duration, unit="ms")
-            frame["available_at"] = frame["timestamp"]
+            # Add elapsed time only after normalizing all clock offsets together.
+            extra["_elapsed"] = pd.to_timedelta(duration, unit="ms")
             frame = pd.concat([frame, extra], ignore_index=True)
     return frame
 
@@ -82,6 +81,8 @@ def read_native(dataset: str, path, *, participant_id=None) -> pd.DataFrame:
 
     Keep coincident events separate. Use available_at (when present) to gate
     history, never timestamp alone. Timezone-aware inputs retain their instants.
+    The Tidepool time field uses UTC. A supplied T1DEXI available_at field
+    must be complete on rows containing positive measurements or events.
     Select exactly one participant from shared Glucobench tables.
     """
     ohio = dataset in {"Ohio2018", "Ohio2020"}
@@ -92,7 +93,10 @@ def read_native(dataset: str, path, *, participant_id=None) -> pd.DataFrame:
     elif dataset in {"Shanghai_T1DM", "Shanghai_T2DM"}:
         frame = _shanghai(path)
     elif dataset == "T1DEXI":
-        frame = pd.read_csv(path, usecols=["timestamp", *_SIGNALS])
+        required = {"timestamp", *_SIGNALS}
+        frame = pd.read_csv(path, usecols=lambda c: c in required or c == "available_at")
+        if not required.issubset(frame):
+            raise ValueError("Missing T1DEXI measurement column")
     elif dataset == "AI4Food":
         frame = pd.read_csv(path, usecols=["timestamp", "glucose_value_in_mg_dl"])
         frame = frame.rename(columns={"glucose_value_in_mg_dl": "cbg"})
@@ -115,16 +119,18 @@ def read_native(dataset: str, path, *, participant_id=None) -> pd.DataFrame:
         frame[signal] = values.where(values.gt(0) & np.isfinite(values))
     frame = frame.dropna(subset=_SIGNALS, how="all").copy()
     columns = ["timestamp", *_SIGNALS]
-    if "available_at" in frame:
-        columns.append("available_at")
     for key in ("timestamp", "available_at"):
         if key in frame:
-            times = pd.to_datetime(frame[key], format="mixed", dayfirst=ohio)
+            times = pd.to_datetime(frame[key], format="mixed", dayfirst=ohio,
+                                   utc=dataset.startswith("Tidepool_"))
             if times.dtype == object:  # mixed UTC offsets across a DST boundary
                 times = pd.to_datetime(frame[key], format="mixed", utc=True)
             if times.isna().any():
                 raise ValueError(f"Missing {key} for a native measurement or event")
             frame[key] = times
+    if "_elapsed" in frame:
+        frame["available_at"] = frame["timestamp"] + frame["_elapsed"].fillna(pd.Timedelta(0))
     if "available_at" in frame:
         frame["available_at"] = frame["available_at"].clip(lower=frame["timestamp"])
+        columns.append("available_at")
     return frame[columns].sort_values("timestamp", kind="stable", ignore_index=True)

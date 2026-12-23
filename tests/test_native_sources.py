@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from data.history import history
 from dataloaders.native_sources import read_native
 
 
@@ -44,6 +45,25 @@ class NativeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_native("Tidepool_SAP100", StringIO(csv.replace("600000", "")))
 
+    def test_extended_boluses_across_fall_back(self):
+        csv = """time,type,value,normal,extended,duration,carbInput
+2021-11-07T01:58:00-04:00,bolus,,1,2,600000,
+2021-11-07T01:30:00-05:00,bolus,,3,4,600000,
+2021-11-07T01:05:00-05:00,cbg,5,,,,
+2021-11-07T01:08:00-05:00,cbg,6,,,,
+"""
+        for name in ("Tidepool_SAP100", "Tidepool_HCL150"):
+            df = read_native(name, StringIO(csv))
+            self.assertTrue(df.timestamp.is_monotonic_increasing)
+            doses = df.loc[df.bolus.notna()]
+            self.assertEqual(doses.bolus.tolist(), [1, 2, 3, 4])
+            self.assertEqual(doses.available_at.tolist(), [
+                pd.Timestamp("2021-11-07T" + time + ":00Z")
+                for time in ("05:58", "06:08", "06:30", "06:40")])
+            for time, total in (("06:05", 1), ("06:08", 3)):
+                origin = pd.Timestamp("2021-11-07T" + time + ":00Z")
+                self.assertEqual(history(df, origin, cadence=5, steps=4).bolus.sum(), total)
+
     def test_shanghai_native_gaps(self):
         raw = pd.DataFrame({"Date": ["2020-01-01 12:01", "2020-01-01 12:16"],
                             "CGM (mg / dl)": [100, 130], "CBG (mg / dl)": [80, 85],
@@ -74,6 +94,24 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(pd.isna(df.cbg.iloc[1]))
         self.assertEqual(df.bolus.dropna().tolist(), [2])
         self.assertEqual(df.carbInput.dropna().tolist(), [15])
+
+    def test_t1dexi_uses_explicit_availability(self):
+        csv = """timestamp,cbg,bolus,carbInput,available_at
+2020-01-01 08:03:00,,2,20,2020-01-01 08:09:00
+2020-01-01 08:05:00,100,,,2020-01-01 08:05:00
+2020-01-01 08:10:00,105,,,2020-01-01 08:10:00
+"""
+        df = read_native("T1DEXI", StringIO(csv))
+        before = history(df, df.timestamp.iloc[1], cadence=5, steps=3)
+        after = history(df, df.timestamp.iloc[2], cadence=5, steps=3)
+        self.assertTrue(before[["bolus", "carbInput"]].isna().all().all())
+        self.assertEqual(after[["bolus", "carbInput"]].sum().tolist(), [2, 20])
+        for value in ("", "invalid"):
+            with self.assertRaises(ValueError):
+                read_native("T1DEXI", StringIO(csv.replace("2020-01-01 08:09:00", value)))
+        missing = csv.replace("carbInput", "unexpected")
+        with self.assertRaises(ValueError):
+            read_native("T1DEXI", StringIO(missing))
 
     def test_ai4food_no_rounding(self):
         csv = "timestamp,glucose_value_in_mg_dl\n2020-01-01 12:02:15+01:00,107"
