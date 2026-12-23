@@ -129,25 +129,22 @@ class SequenceDataset(Dataset):
         self.mask_prob = mask_prob
         self.chance_of_smbg = chance_of_smbg
         self.chance_feature_missing = chance_feature_missing
-        required_metadata = ['diagnosis_type', 'biological_sex', 'device_type', 'age', 'bmi']
         self.mask_future_target_covariates = mask_future_target_covariates
         self.disabled_covariates = disabled_covariates
         self.context_limit = context_limit
         self.baseline = baseline
 
-        # Define default values by field type
-        default_values = {
-            'diagnosis_type': '-', 'biological_sex': '-', 'device_type': '-', 'age': -1, 'bmi': -1                  # numeric field
+        defaults = {
+            "diagnosis_type": "unknown_diagnosis_type",
+            "biological_sex": "unknown_biological_sex",
+            "insulin_treatment": "unknown_insulin_treatment",
+            "age": -1., "bmi": -1.,
         }
-
-        # Create metadata dictionary with appropriate defaults for missing or None values
-        self.metadata = {}
-        for k in required_metadata:
-            if k in metadata and metadata[k] is not None:
-                self.metadata[k] = metadata[k]
-            else:
-                self.metadata[k] = default_values[k]
-        
+        metadata = metadata or {}
+        self.metadata = {
+            name: metadata[name] if metadata.get(name) is not None else default
+            for name, default in defaults.items()
+        }
 
     def _find_valid_indices(self):
         """ Precompute valid indices to avoid checking conditions every time during __getitem__ """

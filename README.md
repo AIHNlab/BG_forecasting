@@ -209,3 +209,5 @@ The code is licensed under the Apache License, Version 2.0 (the "License"); you 
 ## Acknowledgements
 
 This work was supported by the Stiftung Sanitas (Sanitas Diabetes Technologie 2.0 project) and by the European Commission together with the Swiss Confederation–State Secretariat for Education, Research and Innovation (SERI) under project 101057730 MELISSA (Mobile Artificial Intelligence Solution for Diabetes Adaptive Care). Tidepool data were accessed via Vivli, Inc.; Vivli has not contributed to or approved, and is not responsible for, the contents of this repository.
+
+The Transformer implementation incorporates [iTransformer code and its MIT notice](THIRD_PARTY_NOTICES.md).
