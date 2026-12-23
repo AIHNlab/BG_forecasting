@@ -14,3 +14,8 @@
 *.txt
 *events.out*
 .venv*
+
+# Local model artifacts
+*.pt
+*.pt.tmp
+best.tmp

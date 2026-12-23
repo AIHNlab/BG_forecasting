@@ -1,17 +1,27 @@
-"""Registry of all dataset-specific dataloader classes.
+"""Dataset loader exports. Load each source only on explicit use."""
 
-Importing this package makes every dataloader available for dynamic
-class resolution via ``globals()`` in ``DataHandler``.
-"""
+from importlib import import_module
 
-from dataloaders.dataloader import Dataloader
-from dataloaders.dataloader_ohio import DataloaderOhio
-from dataloaders.dataloader_tidepool_sap100 import DataloaderTidepoolSAP100
-from dataloaders.dataloader_tidepool_hcl150 import DataloaderTidepoolHCL150
-from dataloaders.dataloader_t1dexi import DataloaderT1DEXI
-from dataloaders.dataloader_fitbit_isphyncs import DataloaderFTBiSPHYNCS
-from dataloaders.dataloader_merged import DataloaderMerged
-from dataloaders.dataloader_glucobench import DataloaderGlucobench
-from dataloaders.dataloader_shanghai import DataloaderShanghai
-from dataloaders.dataloader_ai4food import DataloaderAI4Food
-from dataloaders.dataloader_geneva import DataloaderGeneva
+# Synthetic CPU checks must not load unrelated source readers.
+_EXPORTS = {
+    "Dataloader": "dataloaders.dataloader",
+    "DataloaderOhio": "dataloaders.dataloader_ohio",
+    "DataloaderTidepoolSAP100": "dataloaders.dataloader_tidepool_sap100",
+    "DataloaderTidepoolHCL150": "dataloaders.dataloader_tidepool_hcl150",
+    "DataloaderT1DEXI": "dataloaders.dataloader_t1dexi",
+    "DataloaderFTBiSPHYNCS": "dataloaders.dataloader_fitbit_isphyncs",
+    "DataloaderMerged": "dataloaders.dataloader_merged",
+    "DataloaderGlucobench": "dataloaders.dataloader_glucobench",
+    "DataloaderShanghai": "dataloaders.dataloader_shanghai",
+    "DataloaderAI4Food": "dataloaders.dataloader_ai4food",
+    "DataloaderGeneva": "dataloaders.dataloader_geneva",
+}
+__all__ = tuple(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
