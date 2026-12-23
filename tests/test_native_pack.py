@@ -13,6 +13,7 @@ from data.recordings import Recording
 from data.windows import Series, Settings, STEP
 from pipeline.native_data import datasets
 from pipeline.native_pack import read_pack, write_pack
+from trainers.native import _check_separation
 
 DIGEST = "a" * 64
 
@@ -54,6 +55,7 @@ class PackTests(unittest.TestCase):
         self.assertEqual(val.record.person, train[0].record.person)
         self.assertEqual(val.times[0] - train[0].times[0], 5 * 288 * STEP)
         before, after = datasets(self.blocks), datasets(restored)
+        _check_separation(after["train"], after["validation"])
         for role, windows in before.items():
             self.assertEqual(len(windows), len(after[role]))
             for index in (0, 23, len(windows)-1):
