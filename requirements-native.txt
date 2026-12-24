@@ -1,0 +1,25 @@
+# Native data preparation, training, evaluation and unittest suite.
+# Reference interpreter: CPython 3.10.12. Use a fresh virtual environment.
+# Install torch 2.5.1 first from the desired CPU or CUDA wheel index.
+# Then run python -m pip install -r requirements-native.txt
+# The public version accepts local builds such as +cpu and +cu118.
+# Direct dependencies only. Record the resolved environment and backend
+# separately for exact replay (reference SciPy 1.12.0 via scikit-learn).
+torch==2.5.1
+numpy==1.26.4
+pandas==2.2.1
+scikit-learn==1.4.1.post1
+joblib==1.6.0
+einops==0.8.2
+
+# Workbook readers for raw inputs (.xlsx and .xls respectively).
+openpyxl==3.1.5
+xlrd==2.0.2
+# PDF metadata extraction also requires the Poppler pdftotext executable.
+
+# Optional CG-EGA: add matplotlib==3.8.3 and the separately supplied
+# unmodified source verified by the grid adapter. Use MPLBACKEND=Agg
+# and VERIFY_PINNED_CGEGA=1 for the optional integration tests.
+# Optional Chronos: provide a frozen offline Chronos-T5 pipeline in a
+# separate environment. Pin chronos-forecasting, transformers, weights
+# and backend together. Synthetic tests do not require these extras.
