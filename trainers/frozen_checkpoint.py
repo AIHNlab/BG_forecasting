@@ -167,6 +167,15 @@ def _load_verified_snapshot(snapshot, validation, *, plan, package_sha256, split
              and best["report"] == report and best["epoch"] == (best_update - 1) // plan.batches_per_epoch
              and best["draws"] == best_update * plan.batch_size
              and all(best[k] == v for k, v in config.items()), "selected checkpoint")
+    if plan.architecture == "timexer":
+        # This new arm has no legacy field omissions. Dict equality alone
+        # accepts e.g. channel_tokens=1 or encoder_layers=True.
+        for key, fields in (("plan", asdict(plan)), ("settings", required["settings"])):
+            for metadata in (config, best, saved):
+                raw = metadata[key]
+                _require(type(raw) is dict and raw.keys() == fields.keys() and
+                         all(type(raw[k]) is type(v) and raw[k] == v for k, v in fields.items()),
+                         "TimeXer " + key)
     weights = saved.pop("model")
     _require(saved == {k: v for k, v in best.items() if k != "model"}, "best metadata")
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):

@@ -72,8 +72,37 @@ def _execution(device):
             torch.set_float32_matmul_precision(precision)
 
 
+def _check_timexer_plan(plan):
+    _require(type(plan) is Plan and type(plan.architecture) is str and plan.architecture == "timexer"
+             and type(plan.mode) is str and plan.mode == "none" and plan.optimize_alarms is False
+             and type(plan.ablation) is str and plan.ablation == "none"
+             and plan.channel_tokens is True and plan.include_metadata is True
+             and type(plan.token_size) is int and plan.token_size > 0 and plan.token_size % 8 == 0
+             and type(plan.encoder_layers) is int and plan.encoder_layers > 0)
+
+
+def _check_timexer(model, data, plan):
+    # Preserve the ability to use earlier bundles without the optional module.
+    from architectures.timexer import TimeXer
+
+    _check_timexer_plan(plan)
+    steps, patch, width = data.cfg.steps, data.cfg.patch, plan.token_size
+    _require(type(model) is TimeXer and model.steps == steps)
+    enc = model.encoder_model
+    _require(enc.patch == patch and enc.d_model == width and enc.n_features == 2
+             and enc.include_metadata is True and enc.clinical_support == frozenset(data.stats.support)
+             and type(enc.channel_tokens) is torch.nn.Parameter
+             and enc.channel_tokens.shape == (2, 1, width)
+             and enc.patch_projection.weight.shape == (width, 2 * patch)
+             and enc.embed.value_embedding.weight.shape == (width, 2 * steps)
+             and len(enc.encoder) == plan.encoder_layers
+             and all(layer.self_attention.num_heads == layer.cross_attention.num_heads == 8
+                     for layer in enc.encoder)
+             and model.forecast_projector[1].weight.shape == (24, width * (steps // patch + 1)))
+
+
 def _check_model(model, data, plan, device):
-    _require(type(plan) is Plan and isinstance(model, torch.nn.Module)
+    _require(type(plan) is Plan and type(plan.architecture) is str and isinstance(model, torch.nn.Module)
              and not any(m.training for m in model.modules())
              and not any(p.requires_grad for p in model.parameters()))
     tensors = (*model.parameters(), *model.buffers())
@@ -86,9 +115,13 @@ def _check_model(model, data, plan, device):
         _require(type(model) is NativeLSTM and model.history_steps == 72)
         return False
     _require(data.cfg.mask_probability > 0)
+    if plan.architecture == "timexer":
+        _check_timexer(model, data, plan)
+        return False
     if plan.architecture == "matched":
         _require(type(model) is MatchedITransformer and model.steps == data.cfg.steps)
     else:
+        _require(plan.architecture == "native")
         cls = _WithoutDiagnosisTreatment if plan.ablation == "no_diagnosis_treatment" else Model
         _require(type(model) is cls and model.seq_len == data.cfg.patch and not model.use_norm
                  and not model.gaussian_forecast

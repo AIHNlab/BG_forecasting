@@ -20,7 +20,7 @@ from trainers.native import Plan
 from trainers.native_run import input_digest
 from trainers.outer_chronos import full_prediction_digest
 from trainers.outer_forecasts import _OuterRows
-from trainers.outer_predict import _check_model, _execution, _neural_pass, _validate
+from trainers.outer_predict import _check_model, _check_timexer_plan, _execution, _neural_pass, _validate
 from trainers.verified_validation import VerifiedValidation, reverify_validation
 
 
@@ -84,10 +84,14 @@ def predict_frozen_points(snapshot, verified, rows, *, purpose, partition, plan,
     outer_inputs pins input_digest(rows.data). After reverify, binding.array_sha256
     is the full-population digest for outer_chronos.paired_batches.
     """
-    _require(purpose == "outer_frozen" and partition in ("test", "holdout")
+    _require(type(purpose) is str and purpose == "outer_frozen"
+             and type(partition) is str and partition in ("test", "holdout")
              and type(rows) is _OuterRows and rows.partition == partition
              and type(verified) is VerifiedValidation and type(plan) is Plan
-             and plan.architecture in ("native", "matched", "lstm"))
+             and type(plan.architecture) is str
+             and plan.architecture in ("native", "matched", "lstm", "timexer"))
+    if plan.architecture == "timexer":
+        _check_timexer_plan(plan)
     _require(all(type(n) is int and n > 0 for n in
                  (train_windows, validation_windows, update, best_update))
              and best_update <= update <= plan.max_updates)
@@ -113,7 +117,8 @@ def predict_frozen_points(snapshot, verified, rows, *, purpose, partition, plan,
     # The newly loaded model never escapes. Keep the real plan for every
     # check, but skip all sigmoid processing even for a trained native head.
     with torch.inference_mode(), _execution(device):
-        _check_model(model, rows.data, plan, device)
+        trained = _check_model(model, rows.data, plan, device)
+        _require(plan.architecture != "timexer" or trained is False)
         if device != "cpu":
             model.to(device)
         output = _neural_pass(model, rows, settings, batch_size, retain=True,
