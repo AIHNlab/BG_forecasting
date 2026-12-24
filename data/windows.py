@@ -332,8 +332,17 @@ class Windows(Dataset):
             raise ValueError("Missing training scaler for an observed channel")
         target = (np.nan_to_num(raw) - stats.mean) / stats.scale
         future, offsets = s.targets(t)
-        return dict(x=x.astype("f"), target=target.astype("f"), observed=observed,
+        row = dict(x=x.astype("f"), target=target.astype("f"), observed=observed,
                     masked=masked, padding=padding, interpolated=present[:, 0] & ~observed[:, 0],
                     future=future.astype("f"), offsets=offsets.astype("f"),
                     origin=int(t), cohort=s.cohort, person=s.record.person, visit=s.record.visit,
                     metadata=s.record.clinical.tokens(pd.Timestamp(t, tz=s.tz)))
+        if self.augment:
+            # Random mask tokens can depend on events before sensor start.
+            # A leading gap after sensor start is not padding. A jittered
+            # first reading may also align just before its raw timestamp.
+            first = cfg.steps - 1 - (int(t) - int(s.times[0])) // STEP
+            if first > 0:
+                first = min(first, int(observed[:, 0].argmax()))
+            row["pre_cgm_patches"] = max(0, first) // cfg.patch
+        return row

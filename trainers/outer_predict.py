@@ -125,6 +125,7 @@ def _check_model(model, data, plan, device):
         cls = _WithoutDiagnosisTreatment if plan.ablation == "no_diagnosis_treatment" else Model
         _require(type(model) is cls and model.seq_len == data.cfg.patch and not model.use_norm
                  and not model.gaussian_forecast
+                 and getattr(model, "no_recorded_events", False) is (plan.ablation == "no_recorded_events")
                  and model.optimize_alarms is plan.optimize_alarms
                  and model.reconstruction == (plan.mode != "none")
                  and model.history_limit == (DAY if plan.ablation == "context_1d" else None))

@@ -140,18 +140,19 @@ class ControlCLITests(unittest.TestCase):
         run(self.args(0, 1) + ["--ablation", "none"])
         run(self.args(1, 2))
         for arm in sorted(_ABLATIONS - {"none"}):
-            self.arm = self.arm.parent / f"full-on-s42-{arm}"
+            mode, alarms = ("none", "off") if arm == "no_recorded_events" else ("full", "on")
+            self.arm = self.arm.parent / f"{mode}-{alarms}-s42-{arm}"
             flags = ["--ablation", arm]
-            result = run(self.args(0, 90000, seed=42) + flags)
+            result = run(self.args(0, 90000, mode, alarms, 42) + flags)
             self.assertEqual(result["ablation"], arm)
-            run(self.args(90000, 90001, seed=42) + flags)
+            run(self.args(90000, 90001, mode, alarms, 42) + flags)
             self.fit.reset_mock()
             latest = self.arm / "latest.pt"
             state = torch.load(latest, weights_only=True)
             state["config"]["plan"]["ablation"] = "none"
             torch.save(state, latest)
             with self.assertRaises(ValueError):
-                run(self.args(90001, 90002, seed=42) + flags)
+                run(self.args(90001, 90002, mode, alarms, 42) + flags)
             self.fit.assert_not_called()
 
     def test_malformed_or_aliased_ablation(self):

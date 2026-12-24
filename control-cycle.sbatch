@@ -69,7 +69,8 @@ trap interrupt USR1 TERM INT
 readonly mode=$5 alarms=$6 seed=$7
 # Optional tenth argument follows the existing start and until bounds.
 readonly ablation=${10-none}
-[[ $ablation =~ ^(none|no_diagnosis_treatment|no_metadata|no_missing_token|no_channel_embedding|context_1d)$ ]]
+[[ $ablation =~ ^(none|no_diagnosis_treatment|no_metadata|no_missing_token|no_channel_embedding|context_1d|no_recorded_events)$ ]]
+[[ $ablation != no_recorded_events || $mode-$alarms-$seed == none-off-42 ]]
 arm="$mode-$alarms-s$seed"
 if [[ $ablation != none ]]; then arm+="-$ablation"; fi
 readonly arm

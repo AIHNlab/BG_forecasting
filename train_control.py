@@ -43,6 +43,8 @@ def control_history(path, plan, update, config, expected, *, final):
 
 def control_plan(mode, alarms, seed, ablation="none"):
     from trainers.native_pilot import PLAN
+    if ablation == "no_recorded_events":
+        require(alarms == "off")
     return replace(PLAN, mode=mode, optimize_alarms=alarms == "on", seed=seed, ablation=ablation)
 
 
@@ -57,7 +59,7 @@ def run(argv):
     parser = LauncherParser()
     parser.add_argument("--ablation", default="none", choices=(
         "none", "no_diagnosis_treatment", "no_metadata", "no_missing_token",
-        "no_channel_embedding", "context_1d"))
+        "no_channel_embedding", "context_1d", "no_recorded_events"))
     parser.add_argument("--mode", choices=("full", "cgm", "none"), required=True)
     parser.add_argument("--alarms", choices=("on", "off"), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43, 44), required=True)
@@ -68,6 +70,7 @@ def run(argv):
     parser.add_argument("--until", type=int, required=True)
     parser.add_argument("--start", type=int, required=True)
     a = parser.parse_args(argv)
+    plan = control_plan(a.mode, a.alarms, a.seed, a.ablation)
     require(0 <= a.start < a.until <= 1_662_500)
     require(all(re.fullmatch("[a-f0-9]{64}", v) for v in (a.digest, a.input_digest)))
     require(a.pack.is_absolute() and a.pack.is_file() and not a.pack.is_symlink()
@@ -105,7 +108,6 @@ def run(argv):
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.deterministic = True
     require(torch.get_default_dtype() == torch.float32)
-    plan = control_plan(a.mode, a.alarms, a.seed, a.ablation)
     require(plan.cycle_updates == 1_662_500)
     with a.pack.open("rb") as stream:
         h = sha256()

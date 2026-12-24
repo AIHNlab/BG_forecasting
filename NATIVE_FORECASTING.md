@@ -181,6 +181,32 @@ the resulting test or holdout dataset and current digest. This path checks
 temporal overlap and never refits preprocessing. Load only trusted checkpoints
 with torch.load(path, map_location="cpu", weights_only=True).
 
+## Supplementary recorded-event control
+
+Compare `none-off-s42` with `none-off-s42-no_recorded_events` using
+`--mode none --alarms off --seed 42 --ablation no_recorded_events`
+for the latter arm. Both optimize forecast error only. Both retain the
+native architecture, clinical metadata, channel identities, initialization,
+draw schedule, training scaler, origins and budget. The canonical input
+digest continues to include the original event records.
+
+At training and inference the control removes all recorded bolus and
+carbohydrate values. During training it preserves the independent random
+mask tokens on all three channels, including on absent event channels
+and during event outages. These tokens come from the original patch
+draw, independent of event presence. Augmented rows carry a count of
+whole patches preceding CGM start. Only this control uses that count,
+setting all channels in those patches to missing so earlier events
+cannot change padding. The first partially occupied patch, jitter-aligned
+readings and subsequent gaps retain their original draws. The resulting
+model input matches ordinary forecast-only training on the same records
+with the event streams deleted. At inference both event inputs are
+entirely missing because there is no random masking.
+
+This comparison measures the contribution of recorded event histories
+given CGM and metadata. It does not remove treatment information from
+metadata or test the effect of withholding events only at inference.
+
 ## Matched model launch settings
 
 Use an explicit expected window count with `matched_pilot.py` via
