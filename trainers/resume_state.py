@@ -164,7 +164,13 @@ def _adam(state, model, train, plan, update, lr, scheduled, used_storage):
     else:
         encoder = model.encoder_model
         sparse = _clinical_steps(train, plan, encoder, update)
-        heads = [p for name, p in model.named_parameters() if "_projector." in name]
+        if plan.architecture == "timexer":
+            heads = list(model.forecast_projector.parameters())
+            params = [*encoder.parameters(), *heads]
+            _check(len(params) == len(names) and {id(p) for p in params} == set(names)
+                   and all(p.requires_grad for p in params), "TimeXer optimizer scope")
+        else:
+            heads = [p for name, p in model.named_parameters() if "_projector." in name]
         groups = [dict(params=list(encoder.parameters()), weight_decay=plan.weight_decay),
                   dict(params=heads)]
     reference = torch.optim.Adam(groups, lr=plan.learning_rate).state_dict()["param_groups"]
