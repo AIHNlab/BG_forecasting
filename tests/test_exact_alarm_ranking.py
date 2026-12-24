@@ -1,18 +1,15 @@
 """Synthetic rational ties, differences smaller than a float ULP and budget edges."""
 from copy import deepcopy
 from fractions import Fraction
-from hashlib import sha256
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
 
 from trainers import event_sweep, validation_threshold
-from trainers.alarm_policy import PolicyBinding, freeze_policy, load_policy
+from trainers.alarm_policy import PolicyBinding, _verify
 from trainers.native_events import MINUTE
-from trainers.validation_predictions import PRIMARY, ValidationOutput, calibrate
+from trainers.validation_predictions import GRID, PRIMARY
 from trainers.validation_threshold import Visit
 
 
@@ -25,7 +22,16 @@ def visit(name, person, y, p, shift=0):
 def population(rows):
     for name in sorted(PRIMARY - {"Ohio"}):
         rows.append(visit(name, 0, np.full(24, 110.), np.full(24, np.nan)))
-    return ValidationOutput({}, [], {("head", "low"): [("type1", r) for r in rows]}, None)
+    return rows
+
+
+def evidence(rows, budget):
+    # Hand-crafted risk sets exercise exact arithmetic in the sweep and policy
+    # verifier. Only actual validation inference may publish a policy.
+    binding = PolicyBinding("a"*64, "b"*64, "c"*64, "d"*64, 1, "low", budget)
+    result = event_sweep.select_threshold(rows, thresholds=GRID, direction="low",
+                                          expected_cohorts=PRIMARY, false_alerts_per_day=budget)
+    return binding, json.loads(json.dumps(result, allow_nan=False))
 
 
 def episodes(sizes, differences, spacing):
@@ -49,45 +55,34 @@ def episodes(sizes, differences, spacing):
 
 
 class ExactRankingTests(unittest.TestCase):
-    def verify(self, output, budget, winner, wrong):
-        rows = [r for _, r in output.visits["head", "low"]]
-        result = calibrate(output, "low", budget=budget)
+    def verify(self, rows, budget, winner, wrong):
+        binding, result = evidence(rows, budget)
         self.assertEqual(result["selected"]["threshold"], winner)
         for module in (validation_threshold, event_sweep):
             reduced = module.select_threshold(rows, thresholds=[.50, .80], direction="low",
                                               expected_cohorts=PRIMARY, false_alerts_per_day=budget)
             self.assertEqual(reduced["selected"], result["selected"])
-        with TemporaryDirectory() as root:
-            path = Path(root) / "policy"
-            binding = PolicyBinding("a"*64, "b"*64, "c"*64, "d"*64, 1, "low", budget)
-            pin = freeze_policy(path, output, binding=binding, evidence=result)
-            self.assertEqual(load_policy(path, expected_sha256=pin, binding=binding).cutoff, winner)
-            doc = json.loads(path.read_bytes())
-            for case in ("wrong_winner", "bad_ratio", "budget", "legacy"):
-                corrupted = deepcopy(doc)
-                evidence = corrupted["evidence"]
-                if case == "wrong_winner":
-                    evidence["selected"] = evidence["candidates"][wrong]
-                elif case == "bad_ratio":
-                    evidence["candidates"][50]["sensitivity_ratio"] = [1, 0]
-                elif case == "budget":
-                    candidate = evidence["candidates"][50]
-                    candidate["feasible"] = not candidate["feasible"]
-                else:
-                    corrupted["schema"] = "validation-head-5min-v1"
-                raw = (json.dumps(corrupted, sort_keys=True, separators=(",", ":")) + "\n").encode()
-                path.write_bytes(raw)
-                with self.assertRaises(ValueError):
-                    load_policy(path, expected_sha256=sha256(raw).hexdigest(), binding=binding)
+        self.assertEqual(_verify(result, binding).cutoff, winner)
+        for case in ("wrong_winner", "bad_ratio", "budget"):
+            corrupted = deepcopy(result)
+            if case == "wrong_winner":
+                corrupted["selected"] = corrupted["candidates"][wrong]
+            elif case == "bad_ratio":
+                corrupted["candidates"][50]["sensitivity_ratio"] = [1, 0]
+            else:
+                candidate = corrupted["candidates"][50]
+                candidate["feasible"] = not candidate["feasible"]
+            with self.assertRaises(ValueError):
+                _verify(corrupted, binding)
         return result
 
     def test_true_tie(self):
-        output = episodes([5, 5], [1, -1], 140)
+        rows = episodes([5, 5], [1, -1], 140)
         # Add two hits shared across both thresholds for the second person.
-        p = output.visits["head", "low"][1][1].scores
+        p = rows[1].scores
         p[[152, 292]] = .80
         for budget in (.25, .5, 1.):
-            result = self.verify(output, budget, .80, 50)
+            result = self.verify(rows, budget, .80, 50)
             a, b = (result["candidates"][i] for i in (50, 80))
             self.assertEqual([a["sensitivity_ratio"], b["sensitivity_ratio"]], [[3, 10]]*2)
             self.assertEqual((a["false_alerts"], b["false_alerts"]), (1, 0))
@@ -111,23 +106,15 @@ class ExactRankingTests(unittest.TestCase):
                 y[20:23], p[20:23] = 60., np.nan
                 p[10] = .80
                 p[40 + 10*np.arange(int(256*budget))] = .80
-                output = population([visit("Ohio", 0, y, p, shift)])
-                rows = [r for _, r in output.visits["head", "low"]]
+                rows = population([visit("Ohio", 0, y, p, shift)])
                 if budget == .5 and shift == -1:
                     # All probabilities above .80 miss the event. At .80 the
                     # rounded rate equals the budget, but it is infeasible.
-                    binding = PolicyBinding("a"*64, "b"*64, "c"*64, "d"*64, 1, "low", budget)
-                    with TemporaryDirectory() as root:
-                        path = Path(root) / "policy"
-                        pin = freeze_policy(path, output, binding=binding)
-                        policy = load_policy(path, expected_sha256=pin, binding=binding)
-                        self.assertEqual(policy.reason, "no_detections")
-                        doc = json.loads(path.read_bytes())
-                        doc["evidence"]["candidates"][80]["feasible"] = True
-                        raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
-                        path.write_bytes(raw)
-                        with self.assertRaises(ValueError):
-                            load_policy(path, expected_sha256=sha256(raw).hexdigest(), binding=binding)
+                    binding, result = evidence(rows, budget)
+                    self.assertEqual(_verify(result, binding).reason, "no_detections")
+                    result["candidates"][80]["feasible"] = True
+                    with self.assertRaises(ValueError):
+                        _verify(result, binding)
                 for module in (validation_threshold, event_sweep):
                     result = module.select_threshold(rows, thresholds=[.80], direction="low",
                                                      expected_cohorts=PRIMARY, false_alerts_per_day=budget)

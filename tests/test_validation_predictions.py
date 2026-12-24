@@ -5,8 +5,11 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 import torch
 
+from data.windows import Series, Windows
+from trainers.development_timing import timing_validation
 from trainers.native import build, evaluate, on_device
 from trainers.native_pilot import PLAN, synthetic
 from trainers.paired_rmse import compare
@@ -19,7 +22,12 @@ from trainers.validation_perturbations import validation_view
 class PredictionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.train, cls.val = synthetic(count=70)
+        cls.train, pilot = synthetic(count=70)
+        # The timing pilot deliberately trims both ends of its origin vector.
+        # Build a short complete visit for the alarm tests instead.
+        s = pilot.series[0]
+        frame = pd.DataFrame(dict(timestamp=pd.to_datetime(s.times[:93]), cbg=110.))
+        cls.val = Windows([Series(s.record, "validation", frame, s.cfg)], pilot.stats)
         cls.plan = replace(PLAN, token_size=16, encoder_layers=1)
         cls.model = build(cls.train, cls.plan).eval().requires_grad_(False)
 
@@ -99,16 +107,31 @@ class PredictionTests(unittest.TestCase):
 
     def test_no_hidden_calibration_and_common_masks(self):
         view = validation_view(self.val, "cgm_outage_30")
-        from data.windows import Windows
         with self.assertRaises(ValueError):
             predict_validation(self.model, Windows(view.series, view.stats), expected={"Ohio"})
         original = predict_validation(self.model, self.val, expected={"Ohio"}, alarms=False)
         altered = predict_validation(self.model, view, expected={"Ohio"})
         cmp = compare(original.participants, altered.participants, expected_cohorts={"Ohio"}, draws=10)
-        self.assertEqual(cmp["cohorts"]["Ohio"]["windows"], [70]*3)
+        self.assertEqual(cmp["cohorts"]["Ohio"]["windows"], [64, 58, 46])
         self.assertEqual(original.visits, {})
         with self.assertRaises(ValueError):
             calibrate(altered, "high")
+
+    def test_unmarked_subsets_cannot_supply_alarm_scores(self):
+        stride = copy.deepcopy(self.val.series[0])
+        stride.cfg = replace(stride.cfg, stride=12)
+        stride.origins = stride._origins()
+        for data in (timing_validation(self.val), Windows([stride], self.val.stats)):
+            with self.subTest(stride=data.cfg.stride):
+                with patch("trainers.validation_predictions.forward") as run:
+                    with self.assertRaisesRegex(ValueError, "complete stride-one"):
+                        predict_validation(self.model, data, expected={"Ohio"})
+                    run.assert_not_called()
+                # Forecast-only comparisons need no warning calibration.
+                output = predict_validation(self.model, data, expected={"Ohio"}, alarms=False)
+                self.assertFalse(output.visits)
+                with self.assertRaises(ValueError):
+                    calibrate(output, "low")
 
     def test_untrained_heads_and_training_inputs_rejected(self):
         no = build(self.train,replace(self.plan,optimize_alarms=False)).eval().requires_grad_(False)

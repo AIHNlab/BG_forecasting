@@ -4,6 +4,8 @@ Freeze from the clean ValidationOutput. Supply the independently verified run
 binding and retain the returned SHA256 outside the artifact. Loading requires
 both pins. Aggregate evidence cannot establish model or split provenance by
 itself. A None cutoff means disabled, including for a score of one.
+Re-freeze v1/v2 policies. Neither required complete stride-one validation
+and a match between the actual prediction inputs and the external pin.
 """
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -19,8 +21,7 @@ from trainers.validation_threshold import _DAY_NS, _feasible, _rank
 from trainers.validation_predictions import GRID, PRIMARY, ValidationOutput, calibrate
 
 
-# v1 omits exact exposures and participant-averaged ratios. Re-freeze from validation.
-_SCHEMA = "validation-head-5min-v2"
+_SCHEMA = "validation-head-5min-v3"
 _COUNTS = ("people", "people_with_events", "eligible_events", "matched", "false_alerts")
 _SUMMARY = {*_COUNTS, "eligible_person_days", "false_per_day", "sensitivity", "exposure_ns", "sensitivity_ratio"}
 _GRID = tuple(i / 100 for i in range(101))
@@ -170,6 +171,9 @@ def freeze_policy(path, output, *, binding, evidence=None):
     path = _private(path)
     _require(type(binding) is PolicyBinding and type(output) is ValidationOutput)
     _require(output.scenario is None and GRID == _GRID and PRIMARY == _PRIMARY)
+    # The inference pass computed this pin from the actual validation windows.
+    # calibrate also rechecks the bound visits before selecting a threshold.
+    _require(output._input_digest == binding.validation_input_digest)
     rows = output.visits.get(("head", binding.direction))
     _require(type(rows) is list and all(v.partition == "validation" and v.scenario is None
                                        for _, v in rows))
@@ -201,8 +205,8 @@ def load_policy(path, *, expected_sha256, binding):
     _require(sha256(raw).hexdigest() == expected_sha256)
     doc = json.loads(raw)
     _keys(doc, {"schema", "binding", "evidence"})
-    if doc["schema"] == "validation-head-5min-v1":
-        raise ValueError("Legacy alarm policy lacks exact evidence. Re-freeze from validation.")
+    if doc["schema"] in ("validation-head-5min-v1", "validation-head-5min-v2"):
+        raise ValueError("Legacy alarm policy. Re-freeze from complete validation.")
     _require(raw == _canonical(doc) and doc["schema"] == _SCHEMA)
     _require(_canonical(doc["binding"]) == _canonical(asdict(binding)))
     return _verify(doc["evidence"], binding)

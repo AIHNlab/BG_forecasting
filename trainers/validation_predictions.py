@@ -3,7 +3,8 @@
 Returned forecasts, participant statistics and visits are sensitive. Do not log them or
 use perturbed inputs for calibration. Pass only aggregate summaries downstream.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 
 import numpy as np
@@ -12,6 +13,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from architectures.native_lstm import NativeLSTM
+from data.windows import Series, Windows
+from pipeline.native_data import DEVELOPMENT
 from trainers.native import forward, on_device, _check_lstm_windows
 from trainers.native_metrics import Metrics
 from trainers.native_run import validation_scenario
@@ -19,6 +22,7 @@ from trainers.origin_stats import ValidationRows, participant_stats
 from trainers.validation_threshold import Visit
 from trainers.event_sweep import select_threshold
 from trainers.native_events import evaluate_events
+from trainers.verified_validation import _validation_digest, reverify_validation
 
 
 PRIMARY = frozenset({"Ohio", "Tidepool_HCL150", "Tidepool_SAP100",
@@ -33,6 +37,43 @@ class ValidationOutput:
     visits: dict
     scenario: str | None
     predictions: np.ndarray | None = None
+    # Only a clean inference pass can bind inputs and scores. In particular,
+    # dataclasses.replace must not copy this provenance onto edited visits.
+    _input_digest: str | None = field(default=None, init=False, compare=False)
+    _head_digest: str | None = field(default=None, init=False, compare=False)
+
+
+def _check_origins(data):
+    # Timing samples are unmarked and can contain every participant. Rebuild
+    # eligibility independently of the submitted origin vectors, at stride one.
+    if (type(data) is not Windows or data.cfg.stride != 1
+            or not np.array_equal(data.ends, np.cumsum([len(s.origins) for s in data.series]))
+            or any(type(s) is not Series or s.cfg != data.cfg or not len(s.origins)
+                   or not np.array_equal(s.origins, s._origins()) for s in data.series)):
+        raise ValueError("Alarms require complete stride-one validation origins")
+
+
+def _head_digest(visits, inputs):
+    """Bind both ordered heads to this pass, including the mutable arrays."""
+    digest = sha256(b"validation-heads-v1\0")
+    digest.update((inputs or "").encode())
+    for direction in ("low", "high"):
+        rows = visits.get(("head", direction))
+        if type(rows) is not list:
+            raise ValueError("Missing validation head")
+        digest.update(len(rows).to_bytes(8, "big"))
+        for group, v in rows:
+            if type(v) is not Visit:
+                raise ValueError("Invalid validation visit")
+            key = (group, v.partition, v.cohort, v.person, v.visit, v.cadence_minutes, v.scenario)
+            digest.update(json.dumps(key, separators=(",", ":")).encode())
+            for a in (v.times_ns, v.glucose, v.scores):
+                if type(a) is not np.ndarray or a.ndim != 1 or a.dtype.kind not in "if":
+                    raise ValueError("Invalid validation vector")
+                digest.update(a.dtype.str.encode())
+                digest.update(len(a).to_bytes(8, "big"))
+                digest.update(np.ascontiguousarray(a).view(np.uint8))
+    return digest.hexdigest()
 
 
 def _group(series):
@@ -123,10 +164,18 @@ def predict_validation(model, data, *, expected, batch_size=32, alarms=True,
         raise ValueError("Require a frozen model, explicit views and fixed coverage")
     if isinstance(model, NativeLSTM):
         _check_lstm_windows(data)
+    trained = getattr(model, "optimize_alarms", False)
+    clean_heads = alarms and trained and scenario is None
+    inputs = None
+    if clean_heads:
+        _check_origins(data)
+        # Smaller cohorts support comparisons, but only the full development
+        # population can supply an independently verifiable policy input pin.
+        if {s.cohort for s in data.series} == DEVELOPMENT:
+            inputs = _validation_digest(data)
     metrics = Metrics()
     device = str(next(model.parameters()).device)
     predictions = np.empty((len(data), 24), dtype=np.float32) if (alarms or retain) else None
-    trained = getattr(model, "optimize_alarms", False)
     heads = ({d: np.empty(len(data)) for d in ("high", "low")} if trained and alarms else None)
 
     def batches():
@@ -161,14 +210,22 @@ def predict_validation(model, data, *, expected, batch_size=32, alarms=True,
                         if alarms else {})
     if retain:
         predictions.flags.writeable = False
-    return ValidationOutput(metrics.report(expected), stats, alarms_by_source,
-                            getattr(data, "scenario", None), predictions if retain else None)
+    output = ValidationOutput(metrics.report(expected), stats, alarms_by_source,
+                              getattr(data, "scenario", None), predictions if retain else None)
+    if clean_heads:
+        if inputs is not None:
+            reverify_validation(data, inputs)
+        object.__setattr__(output, "_input_digest", inputs)
+        object.__setattr__(output, "_head_digest", _head_digest(output.visits, inputs))
+    return output
 
 
 def calibrate(output, direction, *, budget=.5):
     """Fit one direction on the unperturbed primary validation population only."""
-    if (output.scenario is not None or type(budget) is bool or budget not in (.25, .5, 1.) or
-            ("head", direction) not in output.visits):
+    if (type(output) is not ValidationOutput or output.scenario is not None
+            or type(budget) is bool or budget not in (.25, .5, 1.)
+            or direction not in ("low", "high") or not output._head_digest
+            or output._head_digest != _head_digest(output.visits, output._input_digest)):
         raise ValueError("Need unperturbed validation and trained scores")
     rows = [v for group, v in output.visits["head", direction]
             if v.cadence_minutes == 5 and group in ("type1", "type2_insulin")]
