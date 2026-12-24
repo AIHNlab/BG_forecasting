@@ -88,6 +88,17 @@ def _selection(state, plan, update, expected):
     return selected
 
 
+def _timexer_version(state):
+    """Validate the training record independently of the evaluator checkout."""
+    version = state.get("version")
+    _require(type(version) is dict and version.keys() == {"commit", "dirty"}, "TimeXer version")
+    commit, dirty = version["commit"], version["dirty"]
+    _require((commit is None and dirty is None) or
+             (type(commit) is str and re.fullmatch("[0-9a-f]{40}", commit) and type(dirty) is bool),
+             "TimeXer version")
+    return commit, dirty
+
+
 def _stamp(path):
     s = path.lstat()
     _require(stat.S_ISREG(s.st_mode) and s.st_size > 0, "snapshot file")
@@ -167,6 +178,17 @@ def _load_verified_snapshot(snapshot, validation, *, plan, package_sha256, split
              and best["report"] == report and best["epoch"] == (best_update - 1) // plan.batches_per_epoch
              and best["draws"] == best_update * plan.batch_size
              and all(best[k] == v for k, v in config.items()), "selected checkpoint")
+    if plan.architecture == "timexer":
+        _require(_timexer_version(latest) == _timexer_version(best) == _timexer_version(saved),
+                 "TimeXer version")
+        # This new arm has no legacy field omissions. Dict equality alone
+        # accepts e.g. channel_tokens=1 or encoder_layers=True.
+        for key, fields in (("plan", asdict(plan)), ("settings", required["settings"])):
+            for metadata in (config, best, saved):
+                raw = metadata[key]
+                _require(type(raw) is dict and raw.keys() == fields.keys() and
+                         all(type(raw[k]) is type(v) and raw[k] == v for k, v in fields.items()),
+                         "TimeXer " + key)
     weights = saved.pop("model")
     _require(saved == {k: v for k, v in best.items() if k != "model"}, "best metadata")
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
