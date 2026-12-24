@@ -135,18 +135,26 @@ def _development(a):
 def _verify(path, train, plan, config, expected, update, *, device, prior=None):
     """Check a stable pair and sidecar under the exclusive arm reservation."""
     import torch
-    from trainers.resume_state import check_resume_state, _tensor
+    from trainers.native import _version
+    from trainers.resume_state import check_resume_state, _same, _tensor
 
     before = _snapshot(path)
     require(prior is None or before == prior)
     history = checkpoint(path, plan, update, config, expected, final=prior is None)
     state = torch.load(path / "latest.pt", weights_only=True, map_location="cpu")
+    # Use the training source, never a checkpoint, as the version authority.
+    # In a staged source tree without Git both fields are explicitly None.
+    version = _version()
+    require(_same(state.get("version"), version))
     require(state["config"] == config and state["history"] == history and len(history) <= 20)
     require(all(set(row["components"]) == {"forecast"}
                 and row["components"]["forecast"] == row["loss"] >= 0 for row in state["performance"]))
     check_resume_state(state, train, plan=plan, update=update, expected=expected, device=device)
     best = state["best"]
     if best is not None:
+        # The shared metadata comparison alone treats False and 0 as equal.
+        saved = torch.load(path / "best.pt", weights_only=True, map_location="cpu")
+        require(_same(best.get("version"), version) and _same(saved.get("version"), version))
         require(best["epoch"] == (best["update"] - 1) // plan.batches_per_epoch
                 and best["model"].keys() == state["model"].keys()
                 and all(_tensor(best["model"][k], t) for k, t in state["model"].items()))
@@ -184,15 +192,40 @@ def _segment(a, train, val, plan, expected, *, device):
                 validations=len(saved), snapshot_sha256=pin)
 
 
-def run(argv):
+def _launch(a):
     from trainers.stage_c import matched_launch
 
-    a = _args(argv)
-    # Reuse the scheduled single-H100 route only. No local or array variant.
-    require(not os.environ.get("SLURM_ARRAY_JOB_ID") and not os.environ.get("SLURM_ARRAY_TASK_ID"))
+    # Check the effective allocation, including GPUs hidden by a visibility mask.
+    allocation = dict(SLURM_JOB_ACCOUNT="gratis", SLURM_JOB_QOS="job_gratis",
+                      SLURM_JOB_PARTITION="gpu", SLURM_JOB_NUM_NODES="1", SLURM_NTASKS="1",
+                      SLURM_CPUS_PER_TASK="2", SLURM_MEM_PER_NODE="16384", SLURM_GPUS_ON_NODE="1")
+    require(all(os.environ.get(k) == v for k, v in allocation.items()))
+    require(all(not os.environ.get(k) for k in ("SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID"))
+            and os.environ.get("SLURM_RESTART_COUNT", "0") == "0")
+    for key in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS", "SLURM_STEP_GPUS"):
+        if key == "CUDA_VISIBLE_DEVICES" or key in os.environ:
+            require(re.fullmatch(r"[0-9]+|GPU-[0-9A-Fa-f-]+", os.environ.get(key, "")))
+    source = Path(__file__).resolve().parent
+    require(str(source.parent) == os.environ.get("SLURM_SUBMIT_DIR") and Path.cwd() == source)
+    require((source / "architectures/timexer.py").is_file())
+    scratch = Path(os.environ.get("TMPDIR", ""))
+    require(scratch.is_absolute() and scratch.resolve() == scratch
+            and re.fullmatch(r"timexer\.[A-Za-z0-9]{10}", scratch.name)
+            and scratch.parent == Path(os.environ.get("SLURM_TMPDIR") or "/tmp")
+            and not scratch.is_relative_to(source.parent) and not source.parent.is_relative_to(scratch))
+    _private(scratch)
+    require(a.pack.resolve() == a.pack and not a.pack.is_relative_to(scratch)
+            and not a.pack.is_relative_to(source))
+    # The shared route verifies the job ID, actual single visible H100 and source manifest.
     a.local_lstm = False
     root, package, archive, _ = matched_launch(__file__, a)
-    require(package == a.package_sha256 and archive == a.pack_sha256)
+    require(root == source.parent and package == a.package_sha256 and archive == a.pack_sha256)
+    return root
+
+
+def run(argv):
+    a = _args(argv)
+    root = _launch(a)
     with _reservation(root, a):
         import torch
         from pipeline.native_data import DEVELOPMENT

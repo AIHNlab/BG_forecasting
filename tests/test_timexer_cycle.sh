@@ -4,16 +4,18 @@ set -euo pipefail
 umask 077
 script="$(cd -- "$(dirname -- "$0")/.." && pwd)/timexer-cycle.sbatch"
 bash -n "$script"
-for flag in account=gratis partition=gpu qos=job_gratis gres=gpu:h100:1 ntasks=1 \
+for flag in account=gratis partition=gpu qos=job_gratis gres=gpu:h100:1 nodes=1 ntasks=1 \
             cpus-per-task=2 mem=16G time=07:00:00 signal=B:USR1@600 no-requeue; do
     grep -Fxq "#SBATCH --$flag" "$script"
 done
 tmp=$(mktemp -d -- "${TMPDIR:-/tmp}/timexer-test.XXXXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-cd -P -- "$tmp"
+mkdir "$tmp/attempt" "$tmp/scratch"
+cd -P -- "$tmp/attempt"
 sed 's/^srun --ntasks=1 --kill-on-bad-exit=1 //' "$script" > offline
 if grep -Eq '\b(srun|sbatch|salloc|scancel|ssh)\b|^#SBATCH --array' offline; then exit 1; fi
-mkdir source scratch
+mkdir -p source/architectures
+touch source/architectures/timexer.py
 cat > source/train_timexer.py <<'PY'
 from hashlib import sha256
 import json
@@ -58,18 +60,22 @@ if case in report:
 print(json.dumps(report))
 PY
 printf dummy > pack
-sha256sum source/train_timexer.py > SHA256SUMS
+sha256sum source/train_timexer.py source/architectures/timexer.py > SHA256SUMS
 sha256sum < pack | cut -d' ' -f1 > INPUT_SHA256
 manifest=$(sha256sum < SHA256SUMS | cut -d' ' -f1)
 archive=$(cat INPUT_SHA256)
 printf -v zeros '%064d' 0
 args=("$(command -v python3)" "$PWD/pack" "${zeros//0/a}" "${zeros//0/b}")
 touch calls
+overrides=()
 run_case() {
     local expected=$1 rc=0
     shift
-    env -i PATH=/usr/bin:/bin CUDA_VISIBLE_DEVICES='' SLURM_JOB_ID=73 SLURM_SUBMIT_DIR="$PWD" \
-        SLURM_TMPDIR="$PWD/scratch" CASE="${CASE:-ok}" SLURM_ARRAY_TASK_ID="${ARRAY:-}" \
+    env -i PATH=/usr/bin:/bin CUDA_VISIBLE_DEVICES=GPU-00000000-0000-0000-0000-000000000000 \
+        SLURM_JOB_ID=73 SLURM_SUBMIT_DIR="$PWD" SLURM_TMPDIR="$tmp/scratch" \
+        SLURM_JOB_ACCOUNT=gratis SLURM_JOB_QOS=job_gratis SLURM_JOB_PARTITION=gpu \
+        SLURM_JOB_NUM_NODES=1 SLURM_NTASKS=1 SLURM_CPUS_PER_TASK=2 SLURM_MEM_PER_NODE=16384 \
+        SLURM_GPUS_ON_NODE=1 SLURM_JOB_GPUS=3 CASE="${CASE:-ok}" "${overrides[@]}" \
         /bin/bash offline "${args[@]}" "$@" > log 2>&1 || rc=$?
     if grep -Fq PRIVATE_SENTINEL log || grep -Fq "$PWD" log; then exit 1; fi
     if [[ $expected == ok ]]; then
@@ -92,7 +98,18 @@ reject 0 0 "${pins[@]}"
 reject 0 100 "$zeros" "$archive"
 reject 0 100 "$manifest" "$zeros"
 reject 0 100 "${pins[@]}" "$zeros"
-ARRAY=0 reject 0 100 "${pins[@]}"
+ln -s "$PWD" "$tmp/alias"
+for bad in SLURM_JOB_ID=0 SLURM_ARRAY_JOB_ID=8 SLURM_ARRAY_TASK_ID=0 SLURM_RESTART_COUNT=1 \
+           SLURM_JOB_ACCOUNT=other SLURM_JOB_QOS=other SLURM_JOB_PARTITION=other \
+           SLURM_JOB_NUM_NODES=2 SLURM_NTASKS=2 SLURM_CPUS_PER_TASK=4 SLURM_MEM_PER_NODE=32768 \
+           SLURM_GPUS_ON_NODE=2 SLURM_JOB_GPUS=2,3 SLURM_STEP_GPUS=0,1 CUDA_VISIBLE_DEVICES=0,1 \
+           CUDA_VISIBLE_DEVICES= "SLURM_SUBMIT_DIR=$tmp" "SLURM_SUBMIT_DIR=$tmp/alias" \
+           "SLURM_TMPDIR=$PWD"; do
+    overrides=("$bad")
+    reject 0 100 "${pins[@]}"
+    grep -qx 'Stopped phase=preflight reconcile_lock=0' log
+done
+overrides=()
 touch source/unlisted
 reject 0 100 "${pins[@]}"
 rm source/unlisted
@@ -106,7 +123,7 @@ reject 10 20 "${pins[@]}"
 reject 10 20 "${pins[@]}" "$zeros"
 run_case ok 10 1662500 "${pins[@]}" "$prior"
 [[ $(find attempts -name success | wc -l) == 2 ]]
-[[ ! -e arms/.timexer.lock && -z $(ls -A scratch) ]]
+[[ ! -e arms/.timexer.lock && -z $(ls -A "$tmp/scratch") ]]
 mv arms/timexer finished
 CASE=snapshot_sha256 run_case reject 0 10 "${pins[@]}"
 [[ ! -e arms/.timexer.lock ]]

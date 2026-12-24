@@ -77,8 +77,20 @@ else
     [[ $# == 8 ]]
 fi
 [[ ${SLURM_JOB_ID:-} =~ ^[1-9][0-9]*$ && -z ${SLURM_ARRAY_JOB_ID:-} && -z ${SLURM_ARRAY_TASK_ID:-} ]]
-[[ ${SLURM_SUBMIT_DIR:-} == /* ]]
+[[ ${SLURM_RESTART_COUNT-0} == 0 && ${SLURM_JOB_ACCOUNT:-} == gratis && ${SLURM_JOB_QOS:-} == job_gratis ]]
+[[ ${SLURM_JOB_PARTITION:-} == gpu && ${SLURM_JOB_NUM_NODES:-} == 1 && ${SLURM_NTASKS:-} == 1 ]]
+[[ ${SLURM_CPUS_PER_TASK:-} == 2 && ${SLURM_MEM_PER_NODE:-} == 16384 && ${SLURM_GPUS_ON_NODE:-} == 1 ]]
+# The allocated ID and the CUDA-visible index can differ under device isolation.
+for key in CUDA_VISIBLE_DEVICES SLURM_JOB_GPUS SLURM_STEP_GPUS; do
+    if [[ $key == CUDA_VISIBLE_DEVICES || -v $key ]]; then
+        [[ ${!key-} =~ ^([0-9]+|GPU-[0-9A-Fa-f-]+)$ ]]
+    fi
+done
+[[ ${SLURM_SUBMIT_DIR:-} == /* && $(pwd -P) == "$SLURM_SUBMIT_DIR" ]]
 cd -P -- "$SLURM_SUBMIT_DIR"
+[[ $PWD == "$SLURM_SUBMIT_DIR" && $(realpath -e -- "$2") == "$2" && $2 != "$PWD"/source/* ]]
+base=${SLURM_TMPDIR:-/tmp}
+[[ $base == /* && -d $base && $(realpath -e -- "$base") == "$base" && $base != "$PWD" && $base != "$PWD"/* ]]
 private_dir() {
     [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 700 ]]
 }
@@ -102,7 +114,7 @@ fi
 
 phase=integrity
 export LC_ALL=C
-[[ -d source && ! -L source && -f source/train_timexer.py ]]
+[[ -d source && ! -L source && -f source/train_timexer.py && -f source/architectures/timexer.py ]]
 [[ -f SHA256SUMS && ! -L SHA256SUMS && -f INPUT_SHA256 && ! -L INPUT_SHA256 ]]
 # Require a complete, source-only manifest, including the CLI. No symlinks.
 find source ! -type d ! -type f -print -quit > "$attempt/nonregular"
@@ -134,8 +146,6 @@ phase=environment
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export PYTHONNOUSERSITE=1 PYTHONHASHSEED=42 CUBLAS_WORKSPACE_CONFIG=:4096:8
 unset PYTHONPATH PYTHONHOME
-base=${SLURM_TMPDIR:-/tmp}
-[[ $base == /* ]]
 scratch=$(mktemp -d -- "$base/timexer.XXXXXXXXXX")
 export TMPDIR="$scratch" XDG_CACHE_HOME="$scratch" CUDA_CACHE_PATH="$scratch/cuda"
 cd source

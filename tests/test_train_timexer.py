@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -29,8 +30,88 @@ def pin(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        root = self.root = base / "attempt"
+        (root / "arms/.timexer.lock").mkdir(parents=True)
+        source = root / "source"
+        (source / "architectures").mkdir(parents=True)
+        entry = source / "train_timexer.py"
+        entry.write_text("synthetic")
+        model = source / "architectures/timexer.py"
+        model.touch()
+        trainer = source / "trainers/native.py"
+        trainer.parent.mkdir()
+        trainer.touch()
+        manifest = root / "SHA256SUMS"
+        files = (entry, model, trainer)
+        manifest.write_text("".join(f"{pin(p)}  {p.relative_to(root)}\n" for p in files))
+        pack = base / "pack"
+        pack.write_bytes(b"synthetic")
+        (root / "INPUT_SHA256").write_text(pin(pack))
+        scratch = base / "timexer.ABCDE12345"
+        scratch.mkdir()
+        self.argv = ["--pack", str(pack), "--output", str(root / "arms/timexer"),
+                     "--digest", "a"*64, "--input-digest", "b"*64, "--package-sha256",
+                     pin(manifest), "--pack-sha256", pin(pack), "--start", "0", "--until", "10",
+                     "--architecture", "timexer"]
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(source)
+        env = patch.dict(os.environ, clear=True, SLURM_SUBMIT_DIR=str(root), SLURM_JOB_ID="73",
+                         SLURM_JOB_ACCOUNT="gratis", SLURM_JOB_QOS="job_gratis",
+                         SLURM_JOB_PARTITION="gpu", SLURM_JOB_NUM_NODES="1", SLURM_NTASKS="1",
+                         SLURM_CPUS_PER_TASK="2", SLURM_MEM_PER_NODE="16384", SLURM_GPUS_ON_NODE="1",
+                         SLURM_JOB_GPUS="3", SLURM_TMPDIR=str(base), TMPDIR=str(scratch),
+                         CUDA_VISIBLE_DEVICES="0")
+        env.start()
+        self.addCleanup(env.stop)
+        self.mock("train_timexer.__file__", new=str(entry))
+        self.mock("trainers.native.__file__", new=str(trainer))
+        self.mock("torch.cuda.is_available", return_value=True)
+        self.count = self.mock("torch.cuda.device_count", return_value=1)
+        self.gpu = self.mock("torch.cuda.get_device_name", return_value="NVIDIA H100 80GB HBM3")
+        self.mock("torch.backends.cuda", new=SimpleNamespace(matmul=SimpleNamespace()))
+        self.mock("torch.backends.cudnn", new=SimpleNamespace())
+        self.development = self.mock("train_timexer._development", side_effect=RuntimeError("launch accepted"))
+
+    def mock(self, name, **kwargs):
+        context = patch(name, **kwargs)
+        self.addCleanup(context.stop)
+        return context.start()
+
+    def test_effective_allocation_and_paths_before_data(self):
+        for key, value in (("SLURM_JOB_ID", "0"), ("SLURM_ARRAY_JOB_ID", "8"),
+                           ("SLURM_ARRAY_TASK_ID", "0"), ("SLURM_RESTART_COUNT", "1"),
+                           ("SLURM_JOB_ACCOUNT", "other"), ("SLURM_JOB_QOS", "other"),
+                           ("SLURM_JOB_PARTITION", "other"), ("SLURM_JOB_NUM_NODES", "2"),
+                           ("SLURM_NTASKS", "2"), ("SLURM_CPUS_PER_TASK", "4"),
+                           ("SLURM_MEM_PER_NODE", "32768"), ("SLURM_GPUS_ON_NODE", "2"),
+                           ("SLURM_JOB_GPUS", "2,3"), ("SLURM_STEP_GPUS", "0,1"),
+                           ("CUDA_VISIBLE_DEVICES", "0,1"), ("CUDA_VISIBLE_DEVICES", ""),
+                           ("SLURM_SUBMIT_DIR", str(self.root.parent)), ("TMPDIR", str(self.root))):
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
+                tx.run(self.argv)
+        with patch.object(Path, "cwd", return_value=self.root), self.assertRaises(ValueError):
+            tx.run(self.argv)
+        for count, gpu in ((0, ""), (2, "H100"), (1, "A100")):
+            self.count.return_value, self.gpu.return_value = count, gpu
+            with self.assertRaises(ValueError):
+                tx.run(self.argv)
+        self.development.assert_not_called()
+        self.count.return_value, self.gpu.return_value = 1, "NVIDIA H100"
+        with self.assertRaisesRegex(RuntimeError, "launch accepted"):
+            tx.run(self.argv)
+        self.development.assert_called_once()
+        self.assertFalse((self.root / "arms/timexer").exists())
+
+
 class CycleTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         self.addCleanup(restore_random, random_state())
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -155,6 +236,52 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(state["history"], original["history"])
         for key in ("model", "optimizer", "scheduler"):
             torch.testing.assert_close(state[key], original[key], rtol=0, atol=0)
+
+    def test_retained_best_in_staged_source(self):
+        version = dict(commit=None, dirty=None)
+        with patch.object(native, "_version", return_value=version):
+            initial = self.pause()["best"]
+            # Deliberately worse evaluation leaves the previous validation selected.
+            score = float(int(initial["report"]["score"]) + 10)
+            row = dict(initial["report"]["cohorts"]["Ohio"], rmse=[score]*3)
+            report = dict(initial["report"], score=score, rmse=[score]*3, cohorts={"Ohio": row})
+            with patch.object(native, "evaluate", return_value=report):
+                self.assertEqual(self.execute()["validations"], 2)
+        latest = read_state(self.a.output)
+        self.assertEqual(latest["version"], version)
+        self.assertEqual(latest["selection"]["best_update"], 2)
+        saved = torch.load(self.a.output / "best.pt", weights_only=True, map_location="cpu")
+        for best in (latest["best"], saved):
+            self.assertEqual(best["version"], version)
+            self.assertEqual(best["update"], initial["update"])
+            torch.testing.assert_close(best["model"], initial["model"], rtol=0, atol=0)
+
+    def test_reject_version_edits_at_both_boundaries(self):
+        version = dict(commit="a"*40, dirty=False)
+        with patch.object(native, "_version", return_value=version):
+            clean = self.pause()
+            for targets in (("latest",), ("embedded",), ("standalone",), ("embedded", "standalone")):
+                for wrong in (None, dict(commit=version["commit"]), dict(version, extra=0),
+                              dict(version, commit="b"*40), dict(version, dirty=True),
+                              dict(version, dirty=0), dict(commit=None, dirty=None)):
+                    with self.subTest(targets=targets, wrong=wrong):
+                        latest = dict(clean, best=clean["best"].copy())
+                        saved = clean["best"].copy()
+                        records = dict(latest=latest, embedded=latest["best"], standalone=saved)
+                        for name in targets:
+                            if wrong is None:
+                                records[name].pop("version")
+                            else:
+                                records[name]["version"] = wrong
+                        torch.save(latest, self.a.output / "latest.pt")
+                        torch.save(saved, self.a.output / "best.pt")
+                        self.a.resume_sha256 = tx._snapshot(self.a.output)
+                        with patch.object(native, "fit", side_effect=AssertionError), self.assertRaises(ValueError):
+                            self.execute()
+                        # Post-save verification must also reject these bytes without a prior pin.
+                        with self.assertRaises(ValueError):
+                            tx._verify(self.a.output, self.train, SMALL, clean["config"], {"Ohio"},
+                                       self.a.start, device="cpu")
 
     def test_before_validation_and_interrupted_checkpoint(self):
         self.a.until = 1

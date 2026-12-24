@@ -40,6 +40,13 @@ does not imply that a full cycle fits in one segment. Use separate pilot
 evidence for segment sizing. There is no array, automatic continuation or
 automatic requeue.
 
+Submit from the canonical package root. The wrapper and CLI require the
+`gratis` account, `job_gratis` QoS, `gpu` partition, one node and task,
+two CPUs per task, 16,384 MiB per node and one allocated GPU. Only one
+device may be visible and the CLI checks that it is an H100. Both paths
+reject restarts. Keep scratch outside the package and supply the canonical
+pack path outside both scratch and `source/`.
+
 ## Checkpoint handoff
 
 The wrapper writes private bounds and a result under a unique attempt. A
@@ -61,6 +68,12 @@ or restoration of the last verified snapshot. The wrapper never removes
 such evidence or overwrites a fresh-run collision. The status sidecar says
 `mode=none` because reconstruction is off. It cannot identify the model
 without the pinned package and checkpoint configuration.
+
+Before resuming and after saving, the latest checkpoint and both copies
+of any selected best must each match the training source's exact `commit`
+and `dirty` fields. A staged package without Git records both as `None`.
+A checkout records its commit and Boolean working-tree status. Keep the
+reviewed source commit with the independent package manifest pin.
 
 The directory lock and advisory file lock guard cooperating writers.
 Source and input immutability and exclusive directory ownership are assumed.
