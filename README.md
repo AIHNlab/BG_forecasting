@@ -1,5 +1,7 @@
 # Blood Glucose Forecasting
 
+> **Native workflow.** See [Native evaluation](NATIVE_EVALUATION.md) for a synthetic CPU check and verified point forecasts. The Quick Start and Gaussian forecast description below cover the historical `ml_pipeline.py` workflow.
+
 This repository accompanies the paper:
 
 > **Scaling Context in Blood Glucose Prediction with Multi-task Transformers and Unified Clinical Tokenization**
