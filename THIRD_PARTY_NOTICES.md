@@ -59,3 +59,11 @@ Chronos uses the separately obtained
 [Chronos-T5-Base](https://huggingface.co/amazon/chronos-t5-base) model and
 [Chronos](https://github.com/amazon-science/chronos-forecasting) library.
 These files are not bundled here.
+
+## TimeXer
+
+The optional point adapter in `architectures/timexer.py` adapts the MS path of
+[Time-Series-Library TimeXer](https://github.com/thuml/Time-Series-Library/blob/9d582c598eada2c467e6aa311c0d276291f8e7a6/models/TimeXer.py).
+Copyright (c) 2021 THUML @ Tsinghua University.
+Retain the [MIT license](licenses/Time-Series-Library-MIT.txt).
+See [TIMEXER.md](TIMEXER.md) for the adaptations.
