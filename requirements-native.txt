@@ -1,6 +1,7 @@
 # Native data preparation, training, evaluation and unittest suite.
 # Reference interpreter: CPython 3.10.12. Use a fresh virtual environment.
-# Install torch 2.5.1 first from the desired CPU or CUDA wheel index.
+# First install torch 2.5.1 and torchvision 0.20.1 together from the same
+# CPU or CUDA wheel index. Do not mix CPU and CUDA builds.
 # Then run python -m pip install -r requirements-native.txt
 # The public version accepts local builds such as +cpu and +cu118.
 # Direct dependencies only. Record the resolved environment and backend
@@ -17,7 +18,15 @@ openpyxl==3.1.5
 xlrd==2.0.2
 # PDF metadata extraction also requires the Poppler pdftotext executable.
 
-# Optional CG-EGA: add matplotlib==3.8.3 and the separately supplied
+# The legacy final-batch regression test loads the original trainer.
+# These imports are required even for its generated CPU fixtures.
+matplotlib==3.8.3
+pillow==10.2.0
+tensorboard==2.16.2
+torchsummary==1.5.1
+torchvision==0.20.1
+
+# Optional CG-EGA: add the separately supplied
 # unmodified source verified by the grid adapter. Use MPLBACKEND=Agg
 # and VERIFY_PINNED_CGEGA=1 for the optional integration tests.
 # Optional Chronos: provide a frozen offline Chronos-T5 pipeline in a
