@@ -5,7 +5,9 @@ import unittest
 from unittest.mock import patch
 
 import test_verified_forecasts as fixtures
-from trainers.ablation_report import AblationDesign, ablation_report
+from data.windows import Settings
+from trainers.ablation_report import AblationDesign, _paired, ablation_report
+from trainers.native import Plan
 from trainers.native_pilot import PLAN
 from trainers.outer_chronos import full_prediction_digest
 from trainers.verified_forecasts import ForecastPopulation
@@ -145,6 +147,58 @@ class AblationTests(unittest.TestCase):
                        dict(control_plan=replace(d.control_plan, ablation="no_metadata"))):
             with self.subTest(fields=list(fields)), self.assertRaises(ValueError):
                 replace(d, **fields).digest()
+
+    @staticmethod
+    def plan_aliases(plan):
+        class Mode(str):
+            pass
+
+        class LoosePlan(Plan):
+            def __eq__(self, other):
+                return True
+
+        return (replace(plan, include_metadata=1), replace(plan, channel_tokens=1),
+                replace(plan, seed=42.0), replace(plan, sigma=2),
+                replace(plan, mode=Mode(plan.mode)), LoosePlan(**asdict(plan)))
+
+    def test_design_requires_exact_plan_fields_in_both_arms(self):
+        for key in ("reference_plan", "control_plan"):
+            for alias in self.plan_aliases(getattr(self.design, key)):
+                with self.subTest(key=key, alias=alias), self.assertRaises(ValueError):
+                    replace(self.design, **{key: alias}).digest()
+
+    def test_repinning_cannot_change_plan_or_settings_types(self):
+        class LooseSettings(Settings):
+            def __eq__(self, other):
+                return True
+
+        pop = self.data["test"]
+        for name, point in pop.points.items():
+            edits = [dict(plan=p) for p in self.plan_aliases(point.binding.plan)]
+            edits.extend(dict(settings=s) for s in
+                         (Settings(stride=True), Settings(seed=42.0), LooseSettings()))
+            for edit in edits:
+                binding = replace(point.binding, **edit)
+                repinned = replace(point, binding=binding, prediction_sha256=binding.digest())
+                changed = replace(pop, points=pop.points | {name: repinned})
+                pins = self.receipts(self.data | {"test": changed})
+                with self.subTest(name=name, edit=edit), self.assertRaises(ValueError):
+                    self.call(test=changed, prediction_pins=pins)
+
+    def test_row_settings_require_exact_types(self):
+        rows = self.data["test"].rows
+        for obj, key in ((rows, "settings"), (rows.data, "cfg"), (rows.data.series[0], "cfg")):
+            with self.subTest(source=type(obj)), patch.object(obj, key, Settings(stride=True)):
+                with self.assertRaises(ValueError):
+                    self.call()
+
+    def test_recount_accepts_independently_specified_point_plans(self):
+        design = replace(self.design, reference_plan=replace(PLAN, mode="none", optimize_alarms=False),
+                         control_plan=replace(PLAN, mode="none", architecture="matched"))
+        data = self.pair(design)
+        ref, ctl = _paired("test", data["test"], design, self.receipts(data)["test"])
+        self.assertEqual(tuple(ref), data["test"].points["reference"].participants)
+        self.assertEqual(tuple(ctl), data["test"].points["control"].participants)
 
     def test_changed_scaler_support_and_frozen_design(self):
         d = self.design

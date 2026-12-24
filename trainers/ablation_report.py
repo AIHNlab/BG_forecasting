@@ -6,7 +6,7 @@ and runtime upstream. Retain the four predict_frozen_points receipts at
 inference. Never derive expected pins from the submitted objects. No scoring
 of alarms, perturbed inputs, model selection or confirmatory testing.
 """
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from hashlib import sha256
 import json
 
@@ -31,11 +31,22 @@ def _require(ok):
         raise ValueError("Unverified native ablation or unmatched support")
 
 
+def _exact(actual, expected, *, varying=()):
+    # Dataclass equality treats True, 1 and 1.0 as equal. Even fields allowed
+    # to vary in the design must retain the canonical scalar type.
+    if type(actual) is not type(expected) or any(
+            type(getattr(actual, f.name)) is not type(getattr(expected, f.name))
+            for f in fields(expected)):
+        return False
+    if varying:
+        expected = replace(expected, **{name: getattr(actual, name) for name in varying})
+    return actual == expected
+
+
 def _change(a, b):
     for p in (a, b):
-        _require(type(p) is Plan and type(p.seed) is int and p.seed in (42, 43, 44)
-                 and p == replace(PLAN, seed=p.seed, mode=p.mode,
-                                  optimize_alarms=p.optimize_alarms, ablation=p.ablation))
+        _require(_exact(p, PLAN, varying=("seed", "mode", "optimize_alarms", "ablation"))
+                 and p.seed in (42, 43, 44))
     _require(a.seed == b.seed)
     if a.mode != b.mode and a.optimize_alarms != b.optimize_alarms:
         _require(a.mode in ("full", "cgm") and a.optimize_alarms and a.ablation == "none"
@@ -93,9 +104,12 @@ def _paired(role, population, design, pins):
     _require(type(population) is ForecastPopulation and type(population.rows) is _OuterRows)
     rows, points = population.rows, population.points
     pop = getattr(design, role)
+    settings = Settings()
     _require(type(points) is dict and type(pins) is dict
              and set(points) == set(pins) == {"reference", "control"}
-             and rows.partition == role and rows.settings == Settings() and len(rows) == pop.windows
+             and rows.partition == role and _exact(rows.settings, settings)
+             and _exact(rows.data.cfg, settings) and all(_exact(s.cfg, settings) for s in rows.data.series)
+             and len(rows) == pop.windows
              and outer_support_pin(rows, partition=role) == pop.support_sha256
              and input_digest(rows.data) == pop.inputs and _scaler(rows.data.stats) == design.scaler_sha256)
     for name, point in points.items():
@@ -109,13 +123,14 @@ def _paired(role, population, design, pins):
         _require(b.partition == role and b.split == design.split and b.inputs == design.inputs
                  and b.train_windows == design.train_windows and b.validation_windows == design.validation_windows
                  and b.outer_inputs == pop.inputs and b.outer_windows == pop.windows
-                 and b.plan == getattr(design, name + "_plan") and b.settings == Settings()
+                 and type(b.plan) is Plan and _exact(b.plan, getattr(design, name + "_plan"))
+                 and _exact(b.settings, settings)
                  and b.batch_size == 32 and b.device in ("cpu", "cuda:0")
                  and all(getattr(b, k) == v for k, v in asdict(getattr(design, name)).items()))
         point.reverify(pins[name])
     _require(points["reference"].binding.device == points["control"].binding.device)
     # _recount selects 24-column neural indexing by label. These internal
-    # aliases only select columns 5/11/23 after both native identities pass.
+    # aliases only select columns 5/11/23 after both plan identities pass.
     stats, _ = _recount(ForecastPopulation(rows, {"primary": points["reference"],
                                                  "matched": points["control"]}))
     return stats["primary"], stats["matched"]
