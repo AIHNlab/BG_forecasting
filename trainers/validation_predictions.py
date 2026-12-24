@@ -19,6 +19,7 @@ from trainers.native import forward, on_device, _check_lstm_windows
 from trainers.native_metrics import Metrics
 from trainers.native_run import validation_scenario
 from trainers.origin_stats import ValidationRows, participant_stats
+from trainers.outer_predict import _ordered
 from trainers.validation_threshold import Visit
 from trainers.event_sweep import select_threshold
 from trainers.native_events import evaluate_events
@@ -179,14 +180,16 @@ def predict_validation(model, data, *, expected, batch_size=32, alarms=True,
     heads = ({d: np.empty(len(data)) for d in ("high", "low")} if trained and alarms else None)
 
     def batches():
-        offset = 0
         # Even sequential DataLoader iterators draw a base seed.
         generator = torch.Generator(device="cpu").manual_seed(42)
-        for cpu in DataLoader(dataset, batch_size=batch_size, shuffle=False, generator=generator):
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, generator=generator)
+        # Participant statistics can reorder rows by origin. Retained forecasts
+        # and alarm heads must follow the visit order even without future labels.
+        for cpu, span in _ordered(dataset, loader):
             batch = on_device(cpu, device)
             _, forecast, high, low = forward(model, batch)
             values = (forecast * data.stats.scale[0] + data.stats.mean[0]).cpu()
-            n = len(cpu["origin"])
+            n = span.stop - span.start
             if values.shape != (n, 24) or not torch.isfinite(values).all():
                 raise ValueError("Invalid point forecast")
             logits = None
@@ -196,14 +199,11 @@ def predict_validation(model, data, *, expected, batch_size=32, alarms=True,
                     if z is None or z.shape != (n, 1) or not torch.isfinite(z).all():
                         raise ValueError("Invalid alarm output")
                     if heads is not None:
-                        heads[label][offset:offset+n] = z.detach().cpu().double().sigmoid().flatten().numpy()
+                        heads[label][span] = z.detach().cpu().double().sigmoid().flatten().numpy()
             if predictions is not None:
-                predictions[offset:offset+n] = values.numpy()
+                predictions[span] = values.numpy()
             metrics.add(batch, values.to(device), logits=logits)
-            offset += n
             yield cpu, values
-        if offset != len(data):
-            raise ValueError("Incomplete forecast set")
 
     stats = participant_stats(data, batches())
     alarms_by_source = (_visits(data, predictions, heads, include_confirmation=include_confirmation)
