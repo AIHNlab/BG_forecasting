@@ -160,8 +160,19 @@ three held-out cohorts.
 Linear and LSTM take the last 24 and 72 processed slots respectively. With
 15-minute data, the first two slots of each slice can interpolate from the
 preceding measured endpoint at the nominal two- or six-hour boundary.
-Strict shortened-context experiments remove these boundary interpolations
-with `visible_history`.
+The native `context_1d` control keeps the full model's origins, training
+scaler, mask draws and patch positions. It retains the final 288 five-minute
+slots through the origin and removes interpolations using earlier glucose.
+The full model continues to use the original recording start and history.
+
+Within the retained day, patches before the first aligned CGM measurement
+or visible event are missing. Sensor availability is treated as known even
+when training hides a glucose value. A hidden event cannot start a patch.
+From the first active patch onward, all sampled channel masks are preserved.
+Reconstruction support starts at the first retained pre-mask measurement
+or available event, subject to the existing channel gaps. An early hidden
+event can therefore still supervise a missing-token query. This control
+limits historical inputs while retaining the same clinical metadata.
 
 For a separate frozen evaluation, call prepare with the same settings and
 evaluation=True. Check the returned digest against the checkpoint. Pass its
