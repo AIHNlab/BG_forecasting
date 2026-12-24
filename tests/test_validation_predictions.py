@@ -1,5 +1,6 @@
 """End-to-end CPU tests of frozen validation summaries and score provenance."""
 from dataclasses import replace
+from functools import partial
 import copy
 import unittest
 from unittest.mock import patch
@@ -63,6 +64,50 @@ class PredictionTests(unittest.TestCase):
                 self.assertEqual(seen, expected)
                 runs.append(result.predictions)
             np.testing.assert_array_equal(*runs)
+
+    def test_unlabelled_tail_requires_order_before_inference(self):
+        # Two blocks separated by a gap. The final origin of each has no
+        # future readings, but both still receive predictions and head scores.
+        s = self.val.series[0]
+        times = pd.to_datetime(s.times)
+        frame = pd.DataFrame(dict(timestamp=times.append(times[:24] + pd.Timedelta(days=1)), cbg=110.))
+        data = Windows([Series(s.record, "validation", frame, s.cfg)], self.val.stats)
+        self.assertEqual(len(data) % 23, 2)
+        for i in (len(data) - 2, len(data) - 1):
+            self.assertTrue(np.isnan(data[i]["future"]).all())
+        valid = predict_validation(self.model, data, expected={"Ohio"}, batch_size=23, retain=True)
+        self.assertEqual(valid.predictions.shape, (len(data), 24))
+        self.assertEqual(np.isfinite(valid.visits["head", "low"][0][1].scores).sum(), len(data))
+        order = list(range(len(data)))
+        order[-2:] = reversed(order[-2:])
+        loader = partial(torch.utils.data.DataLoader, sampler=order)
+        for alarms, retain in ((True, False), (False, True)):
+            with self.subTest(alarms=alarms), patch("trainers.validation_predictions.DataLoader", loader):
+                with patch("trainers.validation_predictions.on_device", wraps=on_device) as move:
+                    with self.assertRaises(ValueError):
+                        predict_validation(self.model, data, expected={"Ohio"}, batch_size=23,
+                                           alarms=alarms, retain=retain)
+                    self.assertEqual(move.call_count, len(data) // 23)
+
+    def test_equal_timestamps_across_visits_cannot_be_exchanged(self):
+        first = self.val.series[0]
+        second = copy.copy(first)
+        second.record = replace(first.record, visit="second")
+        second.values = first.values + 20.
+        data = Windows([first, second], self.val.stats)
+        # The canonical batch crosses the visit boundary.
+        kw = dict(expected={"Ohio"}, batch_size=16, retain=True)
+        valid = predict_validation(self.model, data, **kw)
+        self.assertEqual(len(valid.visits["head", "high"]), 2)
+        order = list(range(len(data)))
+        boundary = len(first.origins)
+        order[0], order[boundary] = order[boundary], order[0]
+        loader = partial(torch.utils.data.DataLoader, sampler=order)
+        with patch("trainers.validation_predictions.DataLoader", loader):
+            with patch("trainers.validation_predictions.on_device", wraps=on_device) as move:
+                with self.assertRaises(ValueError):
+                    predict_validation(self.model, data, **kw)
+                move.assert_not_called()
 
     def test_retained_points_match_alarm_pass(self):
         defaults = dict(expected={"Ohio"}, batch_size=16)
