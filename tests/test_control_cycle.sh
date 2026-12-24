@@ -139,5 +139,11 @@ reject "${args[@]}" cgm on 42 10 11 context_1d
 run_case ok "${args[@]}" cgm on 42 0 10 context_1d
 reject "${args[@]}" cgm on 42 10 11 no_metadata
 run_case ok "${args[@]}" cgm on 42 10 11 context_1d
-[[ $(find attempts -name success | wc -l) == 12 ]]
+reject "${args[@]}" full off 42 0 10 no_recorded_events
+reject "${args[@]}" none on 42 0 10 no_recorded_events
+reject "${args[@]}" none off 43 0 10 no_recorded_events
+run_case ok "${args[@]}" none off 42 0 10 no_recorded_events
+run_case ok "${args[@]}" none off 42 10 11 no_recorded_events
+[[ $(cat arms/none-off-s42-no_recorded_events/latest.pt) == 11 ]]
+[[ $(find attempts -name success | wc -l) == 14 ]]
 echo "Offline control checks passed"

@@ -29,7 +29,8 @@ from trainers.reconstruction import reconstruction_loss
 
 _ZERO_PARAMETERS = {"no_missing_token": "missing_token",
                     "no_channel_embedding": "encoder_model.channel_tokens"}
-_ABLATIONS = {"none", "no_diagnosis_treatment", "no_metadata", "context_1d", *_ZERO_PARAMETERS}
+_ABLATIONS = {"none", "no_diagnosis_treatment", "no_metadata", "context_1d",
+              "no_recorded_events", *_ZERO_PARAMETERS}
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,10 @@ class Plan:
         if self.ablation != "none" and (self.architecture != "native" or
                                         not self.include_metadata or not self.channel_tokens):
             raise ValueError("Controlled ablations require the full native architecture")
+        if self.ablation == "no_recorded_events" and (
+                self.mode != "none" or self.optimize_alarms or type(self.seed) is not int
+                or self.seed != 42 or self.include_metadata is not True or self.channel_tokens is not True):
+            raise ValueError("Recorded-event control requires native forecast only, seed 42")
         if self.architecture == "timexer" and (
                 self.mode != "none" or self.optimize_alarms or self.include_metadata is not True
                 or self.channel_tokens is not True):
@@ -191,7 +196,9 @@ def build(data, plan):
     # Initialize every parameter first. Keep parameter order, optimizer groups,
     # attention masking, and the five metadata positions unchanged.
     model.history_limit = None
-    if plan.ablation == "context_1d":
+    if plan.ablation == "no_recorded_events":
+        model.no_recorded_events = True
+    elif plan.ablation == "context_1d":
         from trainers.limited_context import DAY
         if data.cfg.patch != 24 or data.cfg.steps <= DAY:
             raise ValueError("One-day control requires longer history in complete 24-slot patches")
@@ -214,6 +221,25 @@ def on_device(batch, device):
     return moved
 
 
+def _without_recorded_events(batch, patch):
+    """Match native augmentation with both source event streams deleted."""
+    x = batch["x"].clone()
+    # Windows reserves -6 for independent patch draws, even on absent
+    # channels and during outages. The local supervision mask does not.
+    events = x[:, :, 1:]
+    events.masked_fill_(events != -6., -9.)
+    if "pre_cgm_patches" in batch:
+        count = batch["pre_cgm_patches"]
+        if count.shape != (len(x),) or count.dtype != torch.int64:
+            raise ValueError("Invalid glucose padding")
+        index = torch.arange(x.size(1), device=x.device) // patch
+        padded = index < count.to(x.device)[:, None]
+        x.masked_fill_(padded.unsqueeze(-1), -9.)
+    elif (x == -6.).any():
+        raise ValueError("Masked inputs require sensor-only padding")
+    return x
+
+
 def forward(model, batch):
     if isinstance(model, NativeLSTM):
         return None, model(batch["x"]), None, None
@@ -231,7 +257,9 @@ def forward(model, batch):
     size = len(batch["x"])
     shape = PeriodicityReshape(model.seq_len)
     x = batch["x"]
-    if getattr(model, "history_limit", None) is not None:
+    if getattr(model, "no_recorded_events", False):
+        x = _without_recorded_events(batch, model.seq_len)
+    elif getattr(model, "history_limit", None) is not None:
         from trainers.limited_context import visible_history
         x = visible_history(batch, model.history_limit)
     patches = shape.apply(x, size, 3)
