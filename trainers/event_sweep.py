@@ -29,7 +29,11 @@ def _issue(t, candidates):
 
 def evaluate_sweep(times_ns, glucose, scores, *, direction, thresholds,
                    cadence_minutes=5, sensitivity=False, strict=False):
-    """Yield (cutoff, EventResult) for sorted unique cutoffs on one recording."""
+    """Yield (cutoff, EventResult) for sorted unique cutoffs on one recording.
+
+    Pass the same issue-time risk mask as evaluate_events. For advance
+    warnings set scores to NaN at current glucose <70 (low) or >180 (high).
+    """
     grid = sorted(set(map(_number, thresholds)))
     t = np.asarray(times_ns)
     y, p = np.asarray(glucose, dtype=float), np.array(scores, dtype=float, copy=True)

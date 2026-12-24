@@ -40,6 +40,21 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(actual, expected)
             self.assertEqual(actual.summary(), expected.summary())
 
+    def test_chronological_matching_can_credit_an_earlier_reminder(self):
+        times = np.arange(37, dtype=np.int64) * 5 * MINUTE
+        for direction, value in (("low", 65.), ("high", 190.)):
+            glucose = np.full(len(times), 100.)
+            glucose[7:10] = glucose[13:16] = value
+            scores = np.full(len(times), .01)
+            scores[glucose == value] = np.nan
+            scores[[0, 6]] = [.85, .80]
+            args = times, glucose, scores
+            results = dict(fast.evaluate_sweep(*args, direction=direction, thresholds=[.80, .85]))
+            self.assertEqual(results[.80].matches, ((0, 7), (6, 13)))
+            self.assertEqual(results[.85].matches, ((0, 7),))
+            for cutoff, result in results.items():
+                self.assertEqual(result, evaluate_events(*args, direction=direction, threshold=cutoff))
+
     def test_irregular_and_strict_all_fields(self):
         for cadence, direction, strict, sensitivity, seed in product(
                 (5, 15), ("high", "low"), (True, False), (True, False), range(5)):

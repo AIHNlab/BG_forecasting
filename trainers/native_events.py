@@ -4,7 +4,10 @@ evaluate_events(times_ns, glucose, scores, *, direction, threshold,
                 cadence_minutes=5, sensitivity=False, strict=False) -> EventResult
 
 Inputs are aligned 1-D arrays: strictly increasing integer nanoseconds, measured
-mg/dL, and causal probabilities in [0,1] (NaN where no forecast was available).
+mg/dL, and causal scores in [0,1] (NaN where no forecast was available).
+Callers define the issue-time risk set. For advance warnings, supply NaN
+at readings already below 70 for low scores or above 180 for high scores.
+Equality stays eligible. This mask must depend only on the present or past.
 Do not pass resampled readings, logits, or concatenate visits. Each consecutive pair
 must be within two minutes (inclusive) of the nominal native interval.
 Use strict=True for exact cadence. No rounding, interpolation or sample reuse.
@@ -23,6 +26,9 @@ event is evaluable with at least one such at-risk forecast in the preceding
 hour. Each exposed opportunity contributes the elapsed interval to the next
 reading, including refractory slots. Sparse forecasts therefore change both
 exposure and event ascertainment.
+The earliest unused warning can match an onset even if a previous onset
+intervened. This chronological assignment can credit a reminder sent
+before an earlier episode to a later episode within the same hour.
 Pool counts and exposure across visits before computing pooled rates.
 """
 from dataclasses import dataclass, field
