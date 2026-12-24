@@ -1,6 +1,7 @@
 """Generated CPU checkpoints only. No hardware query or external files."""
 from copy import deepcopy
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +17,14 @@ from trainers.resume_state import check_resume_state, _schedule
 
 SMALL = replace(PLAN, token_size=16, encoder_layers=1, batch_size=3,
                 batches_per_epoch=3, epochs=10, lr_interval=2, patience=None)
+
+
+def _roundtrip(state):
+    # torch.save preserves tensor views and shared storage.
+    stream = BytesIO()
+    torch.save(state, stream)
+    stream.seek(0)
+    return torch.load(stream, weights_only=True, map_location="cpu")
 
 
 class ResumeTests(unittest.TestCase):
@@ -102,6 +111,67 @@ class ResumeTests(unittest.TestCase):
         ):
             with self.subTest(line=change.__code__.co_firstlineno):
                 rejects(change)
+
+    def test_embedded_best(self):
+        state, train, kw = self.generate()
+        self.assertLess(state["best"]["update"], kw["update"])
+        for change in (
+            lambda b: b.update(epoch=1),
+            lambda b: b.update(epoch=False),
+            lambda b: b.update(model={}),
+            lambda b: b["model"].pop("missing_token"),
+            lambda b: b["model"].update(extra=torch.ones(1)),
+            lambda b: b["model"].update(missing_token=0),
+            lambda b: b["model"].update(missing_token=b["model"]["missing_token"].double()),
+            lambda b: b["model"].update(missing_token=b["model"]["missing_token"].flatten()),
+            lambda b: b["model"]["missing_token"].fill_(float("nan")),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                altered = deepcopy(state)
+                change(altered["best"])
+                with self.assertRaises(ValueError):
+                    check_resume_state(_roundtrip(altered), train, **kw)
+
+        state, train, kw = self.generate(update=SMALL.batches_per_epoch)
+        self.assertEqual(state["best"]["update"], kw["update"])
+        check_resume_state(state, train, **kw)
+        state["best"]["model"]["missing_token"].add_(1)
+        with self.assertRaises(ValueError):
+            check_resume_state(_roundtrip(state), train, **kw)
+
+    def test_adam_storage(self):
+        state, train, kw = self.generate()
+        for change in (
+            lambda v, s: v.update(exp_avg=torch.zeros(1).expand_as(v["exp_avg"])),
+            lambda v, s: v.update(exp_avg_sq=torch.zeros(1).expand_as(v["exp_avg_sq"])),
+            lambda v, s: v.update(exp_avg=v["exp_avg_sq"].view_as(v["exp_avg"])),
+            lambda v, s: v.update(step=s["optimizer"]["state"][1]["step"]),
+            lambda v, s: v.update(exp_avg=s["model"]["encoder_model.channel_tokens"]),
+            lambda v, s: v.update(exp_avg=s["best"]["model"]["encoder_model.channel_tokens"]),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                altered = deepcopy(state)
+                change(altered["optimizer"]["state"][0], altered)
+                with self.assertRaises(ValueError):
+                    check_resume_state(_roundtrip(altered), train, **kw)
+
+        # Different first-element pointers do not imply independent allocations.
+        slot = state["optimizer"]["state"][0]
+        packed = torch.stack([slot["exp_avg"], slot["exp_avg_sq"]])
+        slot["exp_avg"], slot["exp_avg_sq"] = packed.unbind()
+        with self.assertRaisesRegex(ValueError, "Adam storage"):
+            check_resume_state(_roundtrip(state), train, **kw)
+
+    def test_packed_model_weights(self):
+        state, train, kw = self.generate()
+        weights = state["model"]
+        # Packed parameters can occupy disjoint slices of a single allocation.
+        packed = torch.stack([weights["missing_token"], weights["mask_token"]])
+        weights["missing_token"], weights["mask_token"] = packed.unbind()
+        check_resume_state(_roundtrip(state), train, **kw)
+        weights["mask_token"] = packed[0]
+        with self.assertRaises(ValueError):
+            check_resume_state(_roundtrip(state), train, **kw)
 
     def test_early_checkpoint_legacy_and_opaque_cuda(self):
         state, train, kw = self.generate(update=1)

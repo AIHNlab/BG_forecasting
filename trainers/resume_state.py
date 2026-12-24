@@ -131,10 +131,32 @@ def _clinical_steps(train, plan, encoder, update):
 def _tensor(t, reference):
     return (type(t) is torch.Tensor and t.device.type == "cpu" and t.layout == torch.strided
             and t.dtype == reference.dtype and t.shape == reference.shape and not t.requires_grad
-            and torch.isfinite(t).all().item())
+            and t.is_contiguous() and torch.isfinite(t).all().item())
 
 
-def _adam(state, model, train, plan, update, lr, scheduled):
+def _weight_storage(state, model, plan, update):
+    # fit republishes the embedded best on resume, even when it is older.
+    reference = model.state_dict()
+    snapshots = [state["model"]]
+    best = state["best"]
+    if best is not None:
+        snapshots.append(best["model"])
+    for weights in snapshots:
+        _check(isinstance(weights, dict) and weights.keys() == reference.keys()
+               and all(_tensor(weights[k], t) for k, t in reference.items()), "weights")
+        check_ablation_weights(plan, weights)
+    if best is not None and best["update"] == update:
+        _check(all(torch.equal(state["model"][k], best["model"][k]) for k in reference),
+               "best weights at current update")
+
+    # LSTM parameters can be packed together, but no weight ranges overlap.
+    tensors = [t for weights in snapshots for t in weights.values()]
+    spans = sorted((t.data_ptr(), t.data_ptr() + t.nbytes) for t in tensors)
+    _check(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), "overlapping weights")
+    return {t.untyped_storage().data_ptr() for t in tensors}
+
+
+def _adam(state, model, train, plan, update, lr, scheduled, used_storage):
     names = {id(p): name for name, p in model.named_parameters()}
     sparse = {}
     if plan.architecture == "lstm":
@@ -173,6 +195,12 @@ def _adam(state, model, train, plan, update, lr, scheduled):
                and slot["step"].item() == steps, "Adam step")
         _check(_tensor(slot["exp_avg"], param) and _tensor(slot["exp_avg_sq"], param)
                and (slot["exp_avg_sq"] >= 0).all().item(), "Adam moments")
+        # Adam mutates steps and both moments in place. Distinct views can
+        # share a storage even when their first-element pointers differ.
+        for tensor in slot.values():
+            storage = tensor.untyped_storage().data_ptr()
+            _check(not tensor.is_inference() and storage not in used_storage, "Adam storage")
+            used_storage.add(storage)
         if plan.mode == "none" and name.startswith("reconstruction_projector."):
             _check(not slot["exp_avg"].any() and not slot["exp_avg_sq"].any(), "disabled reconstruction")
     _check(set(slots) == expected, "Adam coverage")
@@ -222,18 +250,17 @@ def check_resume_state(state, train, *, plan, update, expected, device, cuda_byt
             best = state["best"]
             _check(_same(checkpoint_plan(best["plan"]), asdict(plan))
                    and all(best[key] == value for key, value in cfg.items() if key != "plan")
-                   and best["report"] == selected and best["update"] == selected["update"]
+                   and best["report"] == selected
+                   and type(best["update"]) is int and best["update"] == selected["update"]
+                   and type(best["epoch"]) is int
+                   and best["epoch"] == (best["update"] - 1) // plan.batches_per_epoch
+                   and type(best["draws"]) is int
                    and best["draws"] == plan.batch_size * selected["update"], "best cursor")
-            check_ablation_weights(plan, best["model"])
         _rng(state["rng"], device, cuda_bytes)
         with torch.random.fork_rng(devices=[], device_type="cpu"), torch.device("cpu"):
             model = build(train, plan)
-        weights = state["model"]
-        reference = model.state_dict()
-        _check(weights.keys() == reference.keys() and all(_tensor(weights[k], t)
-               for k, t in reference.items()), "weights")
-        check_ablation_weights(plan, weights)
-        _adam(state, model, train, plan, update, lr, schedule is not None)
+        used_storage = _weight_storage(state, model, plan, update)
+        _adam(state, model, train, plan, update, lr, schedule is not None, used_storage)
         return lr
     except (KeyError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError) as exc:
         raise ValueError("Malformed resume state") from exc
