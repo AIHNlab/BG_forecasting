@@ -79,6 +79,9 @@ def fixture(root, plan=SMALL, partition="test"):
     latest = dict(config=config, status="paused", update=step, draws=step*plan.batch_size,
                   best=best, model=weights, performance=[dict(update=step)],
                   history=[report], selection=asdict(selection))
+    if plan.architecture == "timexer":
+        latest["version"] = dict(commit=None, dirty=None)
+        best["version"] = dict(commit=None, dirty=None)
     torch.save(latest, path/"latest.pt")
     torch.save(best, path/"best.pt")
     kw = dict(shared, purpose="outer_frozen", partition=partition, outer_inputs=input_digest(outer),

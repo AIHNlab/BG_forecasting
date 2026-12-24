@@ -144,6 +144,55 @@ class TimeXerOuterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _check_model(model, data, PLAN, "cpu")
 
+    def repin_versions(self, latest_version, embedded_version, saved_version):
+        path, best_path = self.path / "latest.pt", self.path / "best.pt"
+        latest = torch.load(path, map_location="cpu", weights_only=True)
+        saved = torch.load(best_path, map_location="cpu", weights_only=True)
+        for state, version in ((latest, latest_version), (latest["best"], embedded_version),
+                               (saved, saved_version)):
+            if version is None:
+                state.pop("version", None)
+            else:
+                state["version"] = version
+        torch.save(latest, path)
+        torch.save(saved, best_path)
+        return dict(latest_sha256=pin(path), best_sha256=pin(best_path))
+
+    def test_staged_and_git_training_versions_independent_of_evaluator(self):
+        with patch("trainers.native._version", side_effect=AssertionError):
+            staged = self.replay()
+            for dirty in (False, True):
+                version = dict(commit="a1"*20, dirty=dirty)
+                git = self.replay(**self.repin_versions(version, version, version))
+                np.testing.assert_array_equal(git.predictions, staged.predictions)
+                self.assertNotEqual(git.prediction_sha256, staged.prediction_sha256)
+
+    def test_repinned_versions_rejected_before_prediction(self):
+        staged = dict(commit=None, dirty=None)
+        git = dict(commit="a"*40, dirty=False)
+        invalid = (None, [], {}, dict(commit=git["commit"]), dict(git, extra=1),
+                   dict(git, dirty=None), dict(git, commit=None), dict(git, dirty=0),
+                   dict(git, dirty=1), dict(git, commit=123), dict(git, commit="a"*39),
+                   dict(git, commit="a"*41), dict(git, commit="A"*40),
+                   dict(git, commit="z"*40), dict(git, commit="a"*40+"\n"))
+        cases = [(bad, bad, bad) for bad in invalid]
+        # Valid records must agree across all three locations. Exercise each
+        # location independently, including False == 0 in dict comparisons.
+        for i in range(3):
+            for other in (None, staged, dict(git, dirty=0), dict(git, dirty=True),
+                          dict(git, commit="b"*40)):
+                versions = [git]*3
+                versions[i] = other
+                cases.append(tuple(versions))
+        cases.append((git, staged, staged))
+        with patch("trainers.frozen_outer_points._neural_pass") as run:
+            for versions in cases:
+                with self.subTest(versions=versions):
+                    pins = self.repin_versions(*versions)
+                    with self.assertRaisesRegex(ValueError, "TimeXer version"):
+                        self.replay(**pins)
+            run.assert_not_called()
+
     def test_repinned_snapshot_type_confusion_and_selected_weights(self):
         path = self.path / "best.pt"
         original = path.read_bytes()
