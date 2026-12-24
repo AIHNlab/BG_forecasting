@@ -108,7 +108,7 @@ class FrozenOuterTests(unittest.TestCase):
         digest = alarm_prediction_digest(
             self.rows, forecasts=output.predictions, **output.heads, package_sha256=b.package_sha256,
             checkpoint_sha256=b.checkpoint_sha256, selected_update=b.selected_update,
-            split_digest=b.split_digest)
+            split_digest=b.split_digest, validation_input_digest=self.verified.validation_digest)
         self.assertEqual(result.prediction_sha256, digest)
         self.assertEqual(self.predict().prediction_sha256, digest)
         self.assertFalse(output.predictions.flags.writeable)
@@ -161,7 +161,7 @@ class FrozenOuterTests(unittest.TestCase):
                 changed = alarm_prediction_digest(
                     rows, forecasts=array, **result.output.heads, package_sha256=b.package_sha256,
                     checkpoint_sha256=b.checkpoint_sha256, selected_update=b.selected_update,
-                    split_digest=b.split_digest)
+                    split_digest=b.split_digest, validation_input_digest=self.verified.validation_digest)
                 self.assertNotEqual(changed, result.prediction_sha256)
 
     def test_wrong_pins_and_purpose(self):

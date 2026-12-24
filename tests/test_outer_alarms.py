@@ -1,5 +1,6 @@
 """Generated episodes and separately generated validation policies. CPU only."""
 from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +15,8 @@ from data.recordings import Recording
 from data.windows import Series, Settings, TrainingStats, Windows
 from trainers.alarm_policy import PolicyBinding, freeze_policy, load_policy
 from trainers.alarm_reporting import alarm_report
-from trainers.outer_alarms import alarm_prediction_digest, score_outer_alarms
+from trainers.alarm_support import outer_alarm_report
+from trainers.outer_alarms import _score_context, alarm_prediction_digest, score_outer_alarms
 from trainers.outer_forecasts import _OuterRows
 from trainers.validation_predictions import ValidationOutput, _visits, score_visits
 
@@ -79,8 +81,10 @@ def inputs(direction="low", slow=False, jitter=False, reverse=False):
 
 
 def signed(rows, arrays, pins):
+    prediction = alarm_prediction_digest(
+        rows, **arrays, validation_input_digest=pins["binding"].validation_input_digest)
     return dict(**arrays, **pins, cadence=rows.data.series[0].record.cadence,
-                expected_prediction_sha256=alarm_prediction_digest(rows, **arrays))
+                expected_prediction_sha256=prediction)
 
 
 class OuterAlarmTests(unittest.TestCase):
@@ -173,6 +177,63 @@ class OuterAlarmTests(unittest.TestCase):
             self.assertEqual(event.exposure_ns, result["forecast"][k].exposure_ns)
             self.assertEqual(event.eligible_onsets, (42,))
 
+    def test_swapped_complete_policy_cannot_change_validation_population(self):
+        rows, arrays = inputs()
+        args = signed(rows, arrays, self.pins["low"])
+        # The alternate policy is genuine. Its binding differs only in the
+        # validation inputs, and we retain the original inference pin.
+        other = self.off["binding"]
+        self.assertNotEqual(args["binding"].validation_input_digest, other.validation_input_digest)
+        self.assertEqual(replace(args["binding"], validation_input_digest=other.validation_input_digest),
+                         other)
+        swapped = args | self.off
+        self.assertEqual(swapped["expected_prediction_sha256"], args["expected_prediction_sha256"])
+        with self.assertRaises(ValueError):
+            score_outer_alarms(rows, **swapped)
+
+    def test_report_rejects_legacy_event_receipts(self):
+        rows, arrays = inputs()
+        args = signed(rows, arrays, self.pins["low"])
+        result = score_outer_alarms(rows, **args)
+        prediction = args["expected_prediction_sha256"]
+        policy = args["expected_policy_sha256"]
+        context = _score_context(rows, args["groups"], prediction, policy)
+        key, event = next(iter(result["head"].items()))
+        payload = [context, key, "head", event._receipt]
+        raw = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+        legacy = sha256(b"outer-alarm-event-v1\0" + raw).hexdigest()
+        result["head"][key] = replace(event, _outer_digest=legacy)
+        with self.assertRaises(ValueError):
+            outer_alarm_report(rows, result, comparator="forecast", partition=rows.partition,
+                               direction="low", groups=args["groups"], cadence=args["cadence"],
+                               expected_cohorts=rows.cohorts, expected_policy_sha256=policy,
+                               expected_prediction_sha256=prediction, draws=10)
+
+    def test_one_prediction_pin_supports_both_directions_and_all_budgets(self):
+        rows, arrays = inputs()
+        args = signed(rows, arrays, self.pins["low"])
+        output, digest = synthetic("on", "low")
+        self.assertEqual(digest, args["binding"].validation_input_digest)
+        with TemporaryDirectory() as directory:
+            for direction in ("low", "high"):
+                for budget in (.25, .5, 1.):
+                    with self.subTest(direction=direction, budget=budget):
+                        binding = replace(args["binding"], direction=direction, budget=budget)
+                        path = Path(directory) / f"{direction}-{budget}"
+                        pin = freeze_policy(path, output, binding=binding)
+                        updated = dict(args, binding=binding, direction=direction, budget=budget,
+                                       policy_path=path, expected_policy_sha256=pin)
+                        result = score_outer_alarms(rows, **updated)
+                        report = outer_alarm_report(
+                            rows, result, comparator="forecast", partition=rows.partition,
+                            direction=direction, groups=args["groups"], cadence=args["cadence"],
+                            expected_cohorts=rows.cohorts, expected_policy_sha256=pin,
+                            expected_prediction_sha256=args["expected_prediction_sha256"], draws=10)
+                        # Both visits contain a low episode. No high episodes
+                        # occurred in this run's validation or outer visits.
+                        self.assertEqual(report["cohorts"]["Ohio"]["a"]["matched"],
+                                         2 if direction == "low" else 0)
+
     def test_bad_or_swapped_pins(self):
         rows, arrays = inputs()
         args = signed(rows, arrays, self.pins["low"])
@@ -194,12 +255,17 @@ class OuterAlarmTests(unittest.TestCase):
 
     def test_support_and_malformed_predictions(self):
         rows, arrays = inputs()
-        for bad in (dict(low=arrays["low"][:-1]), dict(high=arrays["high"][:, None]),
+        with self.assertRaises(TypeError):
+            alarm_prediction_digest(rows, **arrays)
+        digest = self.pins["low"]["binding"].validation_input_digest
+        arrays_with_pin = dict(arrays, validation_input_digest=digest)
+        for bad in (dict(validation_input_digest="short"), dict(validation_input_digest=None),
+                    dict(low=arrays["low"][:-1]), dict(high=arrays["high"][:, None]),
                     dict(high=arrays["high"] + 2.), dict(low=arrays["low"] * np.nan),
                     dict(forecasts=arrays["forecasts"][:, :-1]),
                     dict(forecasts=arrays["forecasts"] * np.nan)):
             with self.assertRaises(ValueError):
-                alarm_prediction_digest(rows, **(arrays | bad))
+                alarm_prediction_digest(rows, **(arrays_with_pin | bad))
         args = signed(rows, arrays, self.pins["low"])
         with patch.object(rows.data.series[0], "scenario", "no_events", create=True):
             with self.assertRaises(ValueError):

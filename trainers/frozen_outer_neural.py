@@ -84,7 +84,8 @@ def predict_frozen_outer(snapshot, verified, rows, *, purpose, partition, plan,
     digest = alarm_prediction_digest(
         rows, forecasts=output.predictions, low=output.heads["low"], high=output.heads["high"],
         package_sha256=package_sha256, checkpoint_sha256=best_sha256,
-        selected_update=best_update, split_digest=split)
+        selected_update=best_update, split_digest=split,
+        validation_input_digest=verified.validation_digest)
     points = _bind_points(
         output, len(rows), partition=partition, plan=plan, settings=Settings(),
         latest_sha256=latest_sha256, best_sha256=best_sha256,

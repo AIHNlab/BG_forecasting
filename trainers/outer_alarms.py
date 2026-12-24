@@ -32,21 +32,25 @@ def _pin(value):
 
 
 def alarm_prediction_digest(rows, *, forecasts, low, high, package_sha256,
-                            checkpoint_sha256, selected_update, split_digest):
+                            checkpoint_sha256, selected_update, split_digest, validation_input_digest):
     """Bind both directions to canonical visit/origin order and exact output bytes.
 
     forecasts: [N,24] mg/dL. low and high: [N] sigmoid probabilities.
     N includes every eligible origin, even where future labels are missing.
+    Supply the independently verified validation digest at inference. This
+    v2 pin covers one validated run across all alarm directions and budgets.
+    Prior v1 pins lacked validation identity and cannot be reused.
     """
     _require(type(rows) is _OuterRows and type(selected_update) is int and selected_update > 0)
     rows._check()
-    for pin in (package_sha256, checkpoint_sha256, split_digest):
+    for pin in (package_sha256, checkpoint_sha256, split_digest, validation_input_digest):
         _pin(pin)
     # input_digest includes ordered source/year, person, visit, measured
     # timestamps, origins, reference values, clinical fields, events and gaps.
     header = [rows.partition, package_sha256, checkpoint_sha256, selected_update,
-              split_digest, input_digest(rows.data), asdict(rows.settings), rows.data.stats.state()]
-    h = sha256(b"outer-warning-predictions-v1\0")
+              split_digest, validation_input_digest, input_digest(rows.data),
+              asdict(rows.settings), rows.data.stats.state()]
+    h = sha256(b"outer-warning-predictions-v2\0")
     h.update(json.dumps(header, sort_keys=True, allow_nan=False, separators=(",", ":")).encode())
     n = len(rows)
     for name, a, shape in (("forecasts", forecasts, (n, 24)), ("low", low, (n,)), ("high", high, (n,))):
@@ -72,7 +76,9 @@ def _event_digest(event, key, source, context):
     event._check_scored()
     payload = [context, key, source, event._receipt]
     raw = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
-    return sha256(b"outer-alarm-event-v1\0" + raw).hexdigest()
+    # Reject scores issued before the prediction pin bound validation inputs,
+    # even when a caller retains both old pins and skips re-scoring.
+    return sha256(b"outer-alarm-event-v2\0" + raw).hexdigest()
 
 
 def score_outer_alarms(rows, *, forecasts, low, high, expected_prediction_sha256,
@@ -99,7 +105,8 @@ def score_outer_alarms(rows, *, forecasts, low, high, expected_prediction_sha256
     policy = load_policy(policy_path, expected_sha256=expected_policy_sha256, binding=binding)
     actual = alarm_prediction_digest(rows, forecasts=forecasts, low=low, high=high,
                                      package_sha256=package_sha256, checkpoint_sha256=checkpoint_sha256,
-                                     selected_update=selected_update, split_digest=split_digest)
+                                     selected_update=selected_update, split_digest=split_digest,
+                                     validation_input_digest=binding.validation_input_digest)
     _require(actual == expected_prediction_sha256)
 
     context = _score_context(rows, groups, actual, expected_policy_sha256)
