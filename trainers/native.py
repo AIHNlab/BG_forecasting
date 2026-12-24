@@ -91,13 +91,17 @@ class Plan:
             raise ValueError("Invalid plan or attention head width")
         if type(self.optimize_alarms) is not bool:
             raise ValueError("optimize_alarms must be boolean")
-        if self.architecture not in {"native", "matched", "lstm"}:
+        if self.architecture not in {"native", "matched", "lstm", "timexer"}:
             raise ValueError("Unknown architecture")
         if self.ablation not in _ABLATIONS:
             raise ValueError("Unknown native ablation")
         if self.ablation != "none" and (self.architecture != "native" or
                                         not self.include_metadata or not self.channel_tokens):
             raise ValueError("Controlled ablations require the full native architecture")
+        if self.architecture == "timexer" and (
+                self.mode != "none" or self.optimize_alarms or self.include_metadata is not True
+                or self.channel_tokens is not True):
+            raise ValueError("TimeXer requires forecast only, metadata and channel tokens")
         if self.architecture == "matched" and (
                 self.mode != "none" or not self.include_metadata or not self.channel_tokens):
             raise ValueError("Matched iTransformer requires mode=none, metadata and channel tokens")
@@ -117,6 +121,11 @@ def checkpoint_plan(fields):
     if type(fields["optimize_alarms"]) is not bool:
         raise ValueError("Invalid checkpoint alarm setting")
     return fields
+
+
+def timexer_plan(base):
+    """Keep the shared native draw, mask and validation schedules."""
+    return replace(base, architecture="timexer", mode="none", optimize_alarms=False)
 
 
 def lstm_plan(base):
@@ -161,6 +170,11 @@ def build(data, plan):
     if plan.architecture == "lstm":
         _check_lstm_windows(data)
         return NativeLSTM(history_steps=72)
+    if plan.architecture == "timexer":
+        # Older source bundles intentionally omit this optional comparison.
+        from architectures.timexer import TimeXer
+        return TimeXer(steps=data.cfg.steps, support=data.stats.support, patch=data.cfg.patch,
+                       width=plan.token_size, layers=plan.encoder_layers)
     if plan.architecture == "matched":
         return MatchedITransformer(steps=data.cfg.steps, support=data.stats.support,
                                    width=plan.token_size, layers=plan.encoder_layers)
@@ -205,6 +219,15 @@ def forward(model, batch):
         return None, model(batch["x"]), None, None
     if isinstance(model, MatchedITransformer):
         return None, model(batch["x"], batch["metadata"]), None, None
+    if not isinstance(model, Model):
+        # Import only after all historical architectures have been handled.
+        from architectures.timexer import TimeXer
+        if not isinstance(model, TimeXer):
+            raise TypeError("Unknown point model")
+        forecast = model(batch["x"], batch["metadata"])
+        if forecast.shape != (len(batch["x"]), 24) or not torch.isfinite(forecast).all():
+            raise ValueError("TimeXer requires 24 finite points per window")
+        return None, forecast, None, None
     size = len(batch["x"])
     shape = PeriodicityReshape(model.seq_len)
     x = batch["x"]
@@ -223,7 +246,7 @@ def losses(model, batch, stats, plan):
     valid = y.isfinite()
     n = valid.sum().clamp_min(1)
     mse = (forecast[valid] - y[valid]).square().sum() / n
-    if plan.architecture in {"matched", "lstm"}:
+    if plan.architecture in {"matched", "lstm", "timexer"}:
         return dict(forecast=mse)
 
     def alarm(x, high):
@@ -398,7 +421,7 @@ def fit(train, validation, plan, directory, *, digest, expected,
         scheduler = None
     else:
         encoder = list(model.encoder_model.parameters())
-        if plan.architecture == "matched":
+        if plan.architecture in {"matched", "timexer"}:
             heads = list(model.forecast_projector.parameters())
         else:
             # Preserve the legacy optimizer scope, including fixed missing/mask vectors.
