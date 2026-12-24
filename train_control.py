@@ -1,5 +1,4 @@
 """One native first-cycle arm. Launch with -B from a trusted, immutable source package."""
-import argparse
 from hashlib import sha256
 from dataclasses import asdict, replace
 import json
@@ -48,26 +47,14 @@ def control_plan(mode, alarms, seed, ablation="none"):
 
 
 def verify_source(root, manifest):
-    # Same source-only sha256sum format as matched-cycle. Reject unlisted files too.
-    source = root / "source"
-    require(source.is_dir() and not source.is_symlink() and (source / "train_control.py").is_file())
-    files = []
-    def fail(error):
-        raise error
-
-    for directory, dirs, names in os.walk(source, onerror=fail):
-        require(all(not (Path(directory) / name).is_symlink() for name in dirs))
-        for name in names:
-            path = Path(directory) / name
-            require(path.is_file() and not path.is_symlink())
-            files.append(f"{sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root)}")
-    payload = manifest.read_bytes()
-    require(sorted(payload.decode().splitlines()) == sorted(files))
-    return sha256(payload).hexdigest()
+    from trainers.stage_c import verify_source as verify_tree
+    return verify_tree(root, manifest, "train_control.py")
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    from trainers.stage_c import LauncherParser, check_blocks
+
+    parser = LauncherParser()
     parser.add_argument("--ablation", default="none", choices=(
         "none", "no_diagnosis_treatment", "no_metadata", "no_missing_token",
         "no_channel_embedding", "context_1d"))
@@ -80,10 +67,6 @@ def run(argv):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--until", type=int, required=True)
     parser.add_argument("--start", type=int, required=True)
-    # argparse otherwise silently accepts repeated options and uses the last value.
-    flags = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
-    if len(set(flags)) != len(flags):
-        parser.error("Repeated option")
     a = parser.parse_args(argv)
     require(0 <= a.start < a.until <= 1_662_500)
     require(all(re.fullmatch("[a-f0-9]{64}", v) for v in (a.digest, a.input_digest)))
@@ -113,7 +96,6 @@ def run(argv):
     from pipeline.native_data import datasets, DEVELOPMENT
     from trainers.native import fit, _package_identity
     from trainers.native_run import input_digest
-    from trainers.stage_c import check_blocks
 
     require(package == _package_identity())
     require(torch.cuda.is_available() and torch.cuda.device_count() == 1)

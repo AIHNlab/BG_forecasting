@@ -1,8 +1,11 @@
 """Generated inputs, mocked H100 CLI, and a real small CPU checkpoint."""
+from contextlib import redirect_stderr
 from copy import copy
 from dataclasses import asdict, replace
 from hashlib import sha256
+from io import StringIO
 import json
+import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,12 +16,14 @@ from unittest.mock import patch
 import torch
 
 import matched_pilot
+import train_development
 from data.windows import Settings
 from pipeline.native_data import DEVELOPMENT, datasets
 from pipeline.native_pack import read_pack, write_pack
 from trainers.native import fit, lstm_plan
 from trainers.native_pilot import PLAN, synthetic
 from trainers.native_run import Selection, input_digest
+from trainers.stage_c import LauncherParser
 from train_matched import matched_history, run
 
 
@@ -42,10 +47,20 @@ class MatchedCLITests(unittest.TestCase):
         data = datasets(read_pack(self.pack, self.digest))
         self.inputs = input_digest(data["train"], data["validation"])
         (root / "INPUT_SHA256").write_text(sha256(self.pack.read_bytes()).hexdigest())
-        (root / "SHA256SUMS").write_bytes(b"generated")
-        self.package = sha256(b"generated").hexdigest()
-        self.mock("train_matched.__file__", new=str(root / "source/train_matched.py"))
-        self.mock("trainers.native.__file__", new=str(root / "source/trainers/native.py"))
+        self.source = root / "source"
+        (self.source / "trainers").mkdir(parents=True)
+        lines = []
+        for module in ("train_matched", "matched_pilot", "trainers.native"):
+            path = self.source / (module.replace(".", "/") + ".py")
+            path.write_bytes(module.encode())
+            lines.append(f"{sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root)}\n")
+            self.mock(module + ".__file__", new=str(path))
+        manifest = "".join(lines).encode()
+        (root / "SHA256SUMS").write_bytes(manifest)
+        self.package = sha256(manifest).hexdigest()
+        env = patch.dict(os.environ, SLURM_JOB_ID="123", TMPDIR=str(root))
+        env.start()
+        self.addCleanup(env.stop)
         self.device = self.mock("torch.cuda.get_device_name", return_value="NVIDIA H100 80GB HBM3")
         self.count = self.mock("torch.cuda.device_count", return_value=1)
         self.mock("torch.cuda.is_available", return_value=True)
@@ -61,6 +76,11 @@ class MatchedCLITests(unittest.TestCase):
     def args(self, start, until):
         return ["--pack", str(self.pack), "--digest", self.digest, "--input-digest", self.inputs,
                 "--output", str(self.arm), "--start", str(start), "--until", str(until)]
+
+    def pilot_args(self, architecture="matched"):
+        target = self.pack.parent / ("result-lstm" if architecture == "lstm" else "result")
+        return self.args(0, 1)[:6] + ["--output", str(target), "--architecture", architecture,
+                                     "--expected-sample-size", str(len(DEVELOPMENT) * 16)]
 
     def save(self, train, val, plan, path, **kw):
         if path.name == "lstm":
@@ -135,6 +155,114 @@ class MatchedCLITests(unittest.TestCase):
         self.fit.assert_not_called()
         self.assertEqual(run(self.args(0, 10) + opt + args)["architecture"], "lstm")
 
+    def test_singleton_options_reject_mixed_forms_before_work(self):
+        bench = self.mock("matched_pilot.benchmark")
+        train = self.args(0, 1)
+        for launcher, args, repeated in (
+            (run, train, ["--until=1662500"]),
+            (run, train[:-2] + ["--until=1"], ["--until", "1662500"]),
+            (train_development.run, train + ["--mode", "full"], ["--until=1662500"]),
+            (train_development.run, train + ["--mode", "full"], ["--mode=cgm"]),
+            (run, train, ["--start=0"]),
+            (run, train, ["--digest", self.digest]),
+            (run, train, ["--local-lstm", "--local-lstm"]),
+            (matched_pilot.run, self.pilot_args(), ["--architecture=lstm"]),
+            (matched_pilot.run, self.pilot_args(), ["--expected-sample-size=1"]),
+        ):
+            with self.subTest(launcher=launcher.__module__, option=repeated), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as rejected:
+                    launcher(args + repeated)
+                self.assertEqual(rejected.exception.code, 2)
+        self.fit.assert_not_called()
+        bench.assert_not_called()
+        self.device.assert_not_called()
+        self.assertEqual(run(train[:-2] + ["--until=1"])["update"], 1)
+
+    def test_aliases_share_the_same_bound(self):
+        parser = LauncherParser()
+        parser.add_argument("--until", "--stop", "-u", type=int)
+        for first in (["--until", "1"], ["-u1"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(first + ["--stop=1662500"])
+        self.assertEqual(parser.parse_args(["--stop=1"]).until, 1)
+
+    def test_h100_requires_scheduled_job_for_both_launchers(self):
+        bench = self.mock("matched_pilot.benchmark")
+        for job in (None, "", "0", "-1", " 12", "12a", "1.0", "12\n", "\u0661"):
+            with self.subTest(job=job), patch.dict(os.environ):
+                if job is None:
+                    del os.environ["SLURM_JOB_ID"]
+                else:
+                    os.environ["SLURM_JOB_ID"] = job
+                with self.assertRaises(ValueError):
+                    run(self.args(0, 1))
+                with self.assertRaises(ValueError):
+                    matched_pilot.run(self.pilot_args())
+        self.fit.assert_not_called()
+        bench.assert_not_called()
+        self.assertFalse((self.pack.parent / "result").exists())
+        self.device.assert_not_called()
+
+    def test_local_package_and_device_checks_before_fit_or_benchmark(self):
+        self.arm = self.pack.parent / "arms/lstm"
+        self.arm.parent.mkdir()
+        bench = self.mock("matched_pilot.benchmark", return_value={"fit_seconds": 1.})
+        args = self.args(0, 1) + ["--architecture=lstm", "--local-lstm"]
+        pilot = self.pilot_args("lstm") + ["--local-lstm"]
+
+        def reject():
+            with self.assertRaises(ValueError):
+                run(args)
+            with self.assertRaises(ValueError):
+                matched_pilot.run(pilot)
+            self.fit.assert_not_called()
+            bench.assert_not_called()
+            self.assertFalse((self.pack.parent / "result-lstm").exists())
+
+        del os.environ["SLURM_JOB_ID"]
+        os.environ["BG_LOCAL_LSTM_GPU"] = self.device.return_value
+        self.device.return_value = "example accelerator"
+        reject()  # Configured device differs.
+        os.environ["BG_LOCAL_LSTM_GPU"] = self.device.return_value
+        with patch.dict(os.environ, SLURM_JOB_ID="123"):
+            reject()
+        with self.assertRaises(ValueError):
+            matched_pilot.run(pilot[:-1])
+        with self.assertRaises(ValueError):
+            matched_pilot.run(self.pilot_args() + ["--local-lstm"])
+        native = self.source / "trainers/native.py"
+        original = native.read_bytes()
+        native.write_bytes(b"tampered")
+        reject()
+        native.unlink()
+        reject()
+        native.write_bytes(original)
+        extra = self.source / "extra.py"
+        extra.write_bytes(b"unlisted")
+        reject()
+        extra.unlink()
+        extra.symlink_to(native)
+        reject()
+        extra.unlink()
+        extra.symlink_to(native.parent, target_is_directory=True)
+        reject()
+        extra.unlink()
+        cache = self.source / "__pycache__/unlisted.pyc"
+        cache.parent.mkdir()
+        cache.touch()
+        reject()
+        cache.unlink()
+        for filename in ("SHA256SUMS", "INPUT_SHA256"):
+            pin = self.pack.parent / filename
+            real = pin.rename(pin.with_suffix(".original"))
+            pin.symlink_to(real)
+            reject()
+            pin.unlink()
+            real.rename(pin)
+        self.assertEqual(run(args)["architecture"], "lstm")
+        self.assertEqual(matched_pilot.run(pilot), "lstm")
+        self.assertEqual(bench.call_args.args[4], self.package)
+
     def test_separate_arm_and_wrong_checkpoint(self):
         arms = self.arm.parent / "arms"
         arms.mkdir()
@@ -157,11 +285,7 @@ class MatchedCLITests(unittest.TestCase):
         self.fit.assert_not_called()
 
     def test_pilot_outputs_and_unmasked_sample(self):
-        env = patch.dict("os.environ", TMPDIR=str(self.arm.parent))
-        env.start()
-        self.addCleanup(env.stop)
         root = self.arm.parent
-        self.mock("matched_pilot.__file__", new=str(root / "source/matched_pilot.py"))
         data = datasets(read_pack(self.pack, self.digest))
         n = len(DEVELOPMENT) * 16  # one generated visit per cohort
         self.inputs = input_digest(data["train"], data["validation"])
@@ -187,7 +311,6 @@ class MatchedCLITests(unittest.TestCase):
     @patch.dict("os.environ", SLURM_JOB_ID="", BG_LOCAL_LSTM_GPU="example accelerator")
     def test_pilot_rejects_wrong_sample_size_before_benchmark(self):
         root = self.arm.parent
-        self.mock("matched_pilot.__file__", new=str(root / "source/matched_pilot.py"))
         self.device.return_value = "example accelerator"
         bench = self.mock("matched_pilot.benchmark")
         args = self.args(0, 1)[:6] + ["--output", str(root / "result-lstm"),

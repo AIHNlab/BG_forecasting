@@ -30,7 +30,7 @@ class StageCTest(unittest.TestCase):
                 series.cohort = name
                 group.append(series)
             self.blocks[windows.partition] = group
-        self.prepare = self.enter_patch("trainers.stage_c.prepare")
+        self.prepare = self.enter_patch("pipeline.native_data.prepare")
         self.prepare.return_value = self.blocks, self.digest
         self.runner = self.enter_patch("trainers.development_timing.benchmark")
         self.log = StringIO()
@@ -103,7 +103,7 @@ class StageCTest(unittest.TestCase):
         self.runner.assert_not_called()
 
     def test_bad_split_before_windows(self):
-        with patch.object(stage_c, "datasets") as build:
+        with patch("pipeline.native_data.datasets") as build:
             for case in ("digest", "test", "holdout", "missing", "ineligible", "mislabel"):
                 with self.subTest(case=case):
                     self.args[3] = str(self.out.parent / case)

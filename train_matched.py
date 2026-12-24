@@ -1,5 +1,4 @@
 """One forecast-only arm on H100 or an explicit local LSTM device. Use the verified source/ package layout."""
-import argparse
 from hashlib import sha256
 from dataclasses import asdict, replace
 import json
@@ -10,6 +9,7 @@ import re
 import sys
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     os.umask(0o077)
     summary_fd = os.dup(1)
     with open(os.devnull, "w") as sink:
@@ -38,7 +38,9 @@ def matched_history(path, plan, update, config, expected, *, final):
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    from trainers.stage_c import LauncherParser, check_blocks, matched_launch
+
+    parser = LauncherParser()
     parser.add_argument("--architecture", choices=("matched", "lstm"), default="matched")
     parser.add_argument("--local-lstm", action="store_true",
                         help="Use the GPU named by BG_LOCAL_LSTM_GPU for LSTM only, outside Slurm")
@@ -55,35 +57,21 @@ def run(argv):
             and a.output.is_absolute())
     require(not a.output.is_symlink() and (a.output.is_dir() if a.start else not a.output.exists()))
 
-    import torch
-    from data.windows import HORIZONS, STEP, nearest
-    from pipeline.native_pack import read_pack
-    from pipeline.native_data import datasets, DEVELOPMENT
-    from trainers.native import fit, _package_identity, lstm_plan, lstm_windows
-    from trainers.native_pilot import PLAN
-    from trainers.native_run import input_digest
-    from trainers.stage_c import check_blocks
-
-    root = Path(__file__).resolve().parent.parent
+    root, package, archive, gpu = matched_launch(__file__, a)
     # Preserve standalone matched output paths, but reserve package arms by name.
     arms = root / "arms"
     if (a.architecture == "lstm" or a.output.is_relative_to(arms)
             or a.output.resolve().is_relative_to(arms)):
         require(not arms.is_symlink() and a.output == arms / a.architecture)
-    manifest, pin = root / "SHA256SUMS", root / "INPUT_SHA256"
-    # As in matched_pilot, the launcher verifies source files against SHA256SUMS.
-    require(all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in (manifest, pin)))
-    package = _package_identity()
-    require(package and package == sha256(manifest.read_bytes()).hexdigest())
-    archive = pin.read_text(encoding="ascii").strip()
-    require(re.fullmatch("[a-f0-9]{64}", archive))
-    require(torch.cuda.is_available() and torch.cuda.device_count() == 1)
-    gpu = torch.cuda.get_device_name(0)
-    if a.local_lstm:
-        require(a.architecture == "lstm" and not os.environ.get("SLURM_JOB_ID")
-                and bool(gpu) and gpu == os.environ.get("BG_LOCAL_LSTM_GPU"))
-    else:
-        require(re.search(r"\bH100\b", gpu))
+
+    import torch
+    from data.windows import HORIZONS, STEP, nearest
+    from pipeline.native_pack import read_pack
+    from pipeline.native_data import datasets, DEVELOPMENT
+    from trainers.native import fit, lstm_plan, lstm_windows
+    from trainers.native_pilot import PLAN
+    from trainers.native_run import input_digest
+
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.deterministic = True
@@ -118,7 +106,7 @@ def run(argv):
     require(not missing)
 
     config = dict(objective="point-only-v1", package_sha256=package,
-                  device="cuda:0", gpu=torch.cuda.get_device_name(0), cuda=torch.version.cuda,
+                  device="cuda:0", gpu=gpu, cuda=torch.version.cuda,
                   plan=asdict(plan), split=a.digest, inputs=a.input_digest,
                   train_windows=len(train), validation_windows=len(val),
                   stats=train.stats.state(), settings=asdict(train.cfg))

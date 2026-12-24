@@ -1,5 +1,4 @@
 """Explicit first-cycle development training from an approved native pack."""
-import argparse
 from dataclasses import asdict, replace
 import json
 import math
@@ -22,12 +21,22 @@ def require(condition):
 
 
 def validate_history(state, plan, update, expected):
+    import numpy as np
+    from data.windows import HORIZONS
     from trainers.native_run import Selection
+
+    def metric(x):
+        return type(x) in (int, float) and x >= 0
+
+    def vector(values, size=len(HORIZONS)):
+        return isinstance(values, list) and len(values) == size and all(map(metric, values))
 
     def finite(x):
         if isinstance(x, (list, dict)):
             return all(finite(v) for v in (x.values() if isinstance(x, dict) else x))
-        return x is None or (isinstance(x, (float, int)) and math.isfinite(x))
+        if isinstance(x, int):
+            return abs(x) <= sys.float_info.max
+        return x is None or (isinstance(x, float) and math.isfinite(x))
 
     history = state["history"]
     checks = set(range(plan.batches_per_epoch, update + 1, plan.batches_per_epoch))
@@ -35,12 +44,28 @@ def validate_history(state, plan, update, expected):
         checks.add(update)
     require([row["update"] for row in history] == sorted(checks) and finite(history))
     selection = Selection()
+    trained = plan.architecture == "native" and plan.optimize_alarms
     for row in history:
         cycle = row["update"] == plan.cycle_updates
-        require(row["cycle_end"] is cycle and set(row["cohorts"]) == expected)
-        for details in row["cohorts"].values():
-            require(len(details["windows"]) == 3 and min(details["windows"]) > 0)
-        selection.observe(row["score"], row["update"], cycle_end=cycle,
+        cohorts = row.get("cohorts")
+        require(row["cycle_end"] is cycle and isinstance(cohorts, dict)
+                and cohorts and set(cohorts) == expected)
+        for details in cohorts.values():
+            require(isinstance(details, dict) and vector(details.get("rmse"))
+                    and vector(details.get("mae")))
+            for counts in (details.get("people"), details.get("windows")):
+                require(isinstance(counts, list) and len(counts) == len(HORIZONS)
+                        and all(type(n) is int and n > 0 for n in counts))
+            require(all(n <= w for n, w in zip(details["people"], details["windows"])))
+        require("alarm_bce" in row)
+        require(vector(row["alarm_bce"], 2) if trained else row["alarm_bce"] is None)
+        # Match Metrics.report exactly, including sorted cohort order and the two reductions.
+        with np.errstate(over="ignore"):
+            means = np.mean([cohorts[c]["rmse"] for c in sorted(cohorts)], axis=0)
+            score = float(means.mean())
+        require(vector(row.get("rmse")) and np.array_equal(means, row["rmse"])
+                and metric(row.get("score")) and score == row["score"])
+        selection.observe(score, row["update"], cycle_end=cycle,
                           patience=plan.patience, min_delta=plan.min_delta)
     require(state["selection"] == asdict(selection))
     require(state["performance"][-1]["update"] == update and finite(state["performance"]))
@@ -82,7 +107,9 @@ def checkpoint(path, plan, update, config, expected, *, final):
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    from trainers.stage_c import LauncherParser, check_blocks
+
+    parser = LauncherParser()
     parser.add_argument("--pack", type=Path, required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--input-digest", required=True)
@@ -103,7 +130,6 @@ def run(argv):
     from trainers.native import fit
     from trainers.native_pilot import PLAN
     from trainers.native_run import input_digest
-    from trainers.stage_c import check_blocks
 
     require(torch.cuda.is_available() and torch.cuda.device_count() == 1
             and torch.cuda.get_device_name(0) == "NVIDIA GeForce RTX 4090")

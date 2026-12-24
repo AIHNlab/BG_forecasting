@@ -1,6 +1,8 @@
 """Bounded development timing. Run as python -m trainers.stage_c."""
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -9,12 +11,6 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-import numpy as np
-
-from data.windows import HORIZONS
-from pipeline.native_data import DEVELOPMENT, datasets, prepare
-from trainers.development_timing import development_timing, timing_validation
-
 
 EXPECTED = frozenset({
     "Ohio", "Tidepool_SAP100", "Tidepool_HCL150", "T1DEXI", "AI4Food",
@@ -22,7 +18,86 @@ EXPECTED = frozenset({
 })
 
 
+class _StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if self.dest in parser.seen:
+            parser.error("Repeated option")
+        parser.seen.add(self.dest)
+        setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+class LauncherParser(argparse.ArgumentParser):
+    """Check each destination once, after argparse resolves aliases and '='."""
+    def __init__(self):
+        super().__init__(allow_abbrev=False)
+        self.register("action", None, _StoreOnce)
+        self.register("action", "store_true", partial(_StoreOnce, nargs=0, const=True, default=False))
+
+    def parse_known_args(self, args=None, namespace=None):
+        self.seen = set()
+        return super().parse_known_args(args, namespace)
+
+
+def verify_source(root, manifest, entry):
+    """Match the entire source-only sha256sum manifest, including the launcher."""
+    source = root / "source"
+    if (source.is_symlink() or not source.is_dir() or not (source / entry).is_file()
+            or manifest.is_symlink() or not manifest.is_file()):
+        raise ValueError("Invalid source package")
+
+    def fail(error):
+        raise error
+
+    files = []
+    for directory, dirs, names in os.walk(source, onerror=fail):
+        if any((Path(directory) / name).is_symlink() for name in dirs):
+            raise ValueError("Linked source directory")
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Invalid source file")
+            files.append(f"{sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root)}")
+    payload = manifest.read_bytes()
+    if sorted(payload.decode().splitlines()) != sorted(files):
+        raise ValueError("Source manifest mismatch")
+    return sha256(payload).hexdigest()
+
+
+def matched_launch(filename, args):
+    """Check the immutable package and the selected device route before work."""
+    entry = Path(filename).absolute()
+    root = entry.parent.parent
+    pin = root / "INPUT_SHA256"
+    if (entry.parent != root / "source" or entry.resolve() != entry
+            or pin.is_symlink() or not pin.is_file()):
+        raise ValueError("Invalid package layout")
+    package = verify_source(root, root / "SHA256SUMS", entry.name)
+    archive = pin.read_text(encoding="ascii").strip()
+    if not re.fullmatch("[a-f0-9]{64}", archive):
+        raise ValueError("Invalid package identity")
+    job = os.environ.get("SLURM_JOB_ID", "")
+    local_gpu = os.environ.get("BG_LOCAL_LSTM_GPU")
+    if args.local_lstm:
+        if job or args.architecture != "lstm" or not local_gpu:
+            raise ValueError("Invalid local LSTM request")
+    elif not re.fullmatch("[1-9][0-9]*", job):
+        raise ValueError("Expected a scheduled job")
+    import torch
+    from trainers.native import _package_identity
+
+    if package != _package_identity():
+        raise ValueError("Invalid training package")
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise ValueError("Expected one visible device")
+    gpu = torch.cuda.get_device_name(0)
+    if not (gpu == local_gpu if args.local_lstm else re.search(r"\bH100\b", gpu)):
+        raise ValueError("Unexpected device")
+    return root, package, archive, gpu
+
+
 def check_blocks(blocks):
+    from pipeline.native_data import DEVELOPMENT
+
     if DEVELOPMENT != EXPECTED or set(blocks) != {"train", "validation"}:
         raise ValueError("Unexpected development split")
     for role, group in blocks.items():
@@ -33,6 +108,10 @@ def check_blocks(blocks):
 
 
 def check_sample(validation):
+    import numpy as np
+    from data.windows import HORIZONS
+    from trainers.development_timing import timing_validation
+
     # Use the same deterministic sample as development_timing.
     sample = timing_validation(validation)
     columns = np.array(HORIZONS) - 1
@@ -68,6 +147,9 @@ def arm_timings(arm):
 
 
 def main(argv=None):
+    from pipeline.native_data import datasets, prepare
+    from trainers.development_timing import development_timing
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, required=True, help="Absolute source directory")
     parser.add_argument("--authorized-source-root", type=Path, required=True,

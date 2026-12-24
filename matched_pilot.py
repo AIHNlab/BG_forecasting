@@ -1,5 +1,4 @@
 """Single-use matched development timing. Persist only an allowlist of timings."""
-import argparse
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
@@ -77,7 +76,9 @@ def benchmark(train, validation, sample, args, package, work):
 
 
 def run(argv):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    from trainers.stage_c import LauncherParser, check_blocks, check_sample, matched_launch
+
+    parser = LauncherParser()
     parser.add_argument("--architecture", choices=("matched", "lstm"), default="matched")
     parser.add_argument("--local-lstm", action="store_true",
                         help="Use the GPU named by BG_LOCAL_LSTM_GPU for LSTM only, outside Slurm")
@@ -89,30 +90,19 @@ def run(argv):
     parser.add_argument("--output", type=Path, required=True)
     a = parser.parse_args(argv)
     require(a.expected_sample_size > 0)
-    root = Path(__file__).resolve().parent.parent
-    archive = (root / "INPUT_SHA256").read_text(encoding="ascii").strip()
-    package = sha256((root / "SHA256SUMS").read_bytes()).hexdigest()
-    require(all(re.fullmatch("[a-f0-9]{64}", x) for x in (a.digest, a.input_digest, archive)))
+    require(all(re.fullmatch("[a-f0-9]{64}", x) for x in (a.digest, a.input_digest)))
+    root, package, archive, _ = matched_launch(__file__, a)
     require(a.pack.is_absolute() and a.pack.is_file() and not a.pack.is_symlink())
     result_dir = "result-lstm" if a.architecture == "lstm" else "result"
     require(a.output.is_absolute() and a.output == root / result_dir)
     a.output.mkdir(mode=0o700, exist_ok=False)
 
-    import torch
     from pipeline.native_data import datasets
     from pipeline.native_pack import read_pack
     from trainers.development_timing import timing_validation
     from trainers.native import lstm_windows
     from trainers.native_run import input_digest
-    from trainers.stage_c import check_blocks, check_sample
 
-    require(torch.cuda.is_available() and torch.cuda.device_count() == 1)
-    gpu = torch.cuda.get_device_name(0)
-    if a.local_lstm:
-        require(a.architecture == "lstm" and not os.environ.get("SLURM_JOB_ID")
-                and bool(gpu) and gpu == os.environ.get("BG_LOCAL_LSTM_GPU"))
-    else:
-        require(re.search(r"\bH100\b", gpu))
     start = perf_counter()
     with a.pack.open("rb") as stream:
         h = sha256()
@@ -145,6 +135,7 @@ def run(argv):
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     os.umask(0o077)
     status = os.dup(1)
     with open(os.devnull, "w") as sink:

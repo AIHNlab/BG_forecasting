@@ -183,7 +183,14 @@ digest, input digest, expected sample size and optional architecture
 For a local LSTM pilot or training run outside Slurm, set
 `BG_LOCAL_LSTM_GPU` to the exact approved device name and pass
 `--architecture lstm --local-lstm`. Exactly one CUDA device must be
-visible. The scheduled comparator path requires one H100.
+visible. The scheduled comparator path requires a positive numeric
+`SLURM_JOB_ID` and one H100. Pass each option only once.
+
+Launch from the trusted `source/` directory with `python -B -m matched_pilot`
+or `python -B -m train_matched`. Both check all source files against the
+package's `SHA256SUMS` and verify the input against `INPUT_SHA256`. Keep
+the source tree free of symlinks and unlisted files, including cached
+bytecode.
 
 ## Technical timing
 

@@ -13,7 +13,7 @@ from pipeline.native_data import DEVELOPMENT, datasets
 from pipeline.native_pack import read_pack, write_pack
 from trainers.native_pilot import PLAN, synthetic
 from trainers.native_run import Selection, input_digest
-from train_development import run
+from train_development import run, validate_history
 
 
 class DevelopmentTests(unittest.TestCase):
@@ -72,8 +72,9 @@ class DevelopmentTests(unittest.TestCase):
             steps.append(update)
         for step in steps:
             cycle = step == plan.cycle_updates
-            row = dict(update=step, cycle_end=cycle, score=1.,
-                       cohorts={c: dict(windows=[1, 2, 3]) for c in DEVELOPMENT})
+            row = dict(update=step, cycle_end=cycle, score=1., rmse=[1.] * 3, alarm_bce=[1., 2.],
+                       cohorts={c: dict(windows=[1, 2, 3], people=[1] * 3, rmse=[1.] * 3,
+                                        mae=[1.] * 3) for c in DEVELOPMENT})
             history.append(row)
             if selection.observe(1., step, cycle_end=cycle, patience=1, min_delta=.05):
                 best = dict(**config, update=step, report=row, model=deepcopy(model))
@@ -138,6 +139,61 @@ class DevelopmentTests(unittest.TestCase):
         self.assertEqual(latest.read_bytes(), saved)
         self.assertEqual(best.read_bytes(), before)
         self.fit.assert_not_called()
+
+    def test_resume_recomputes_score_even_when_both_checkpoints_agree(self):
+        run(self.args(until=90000))
+        self.fit.reset_mock()
+        latest, best = self.arm / "latest.pt", self.arm / "best.pt"
+        state = torch.load(latest, weights_only=True)
+        row = state["history"][0]
+        row["rmse"] = [20.] * 3
+        for details in row["cohorts"].values():
+            details["rmse"] = [20.] * 3
+        # Both reports and selection agree on 1, but the measured score is 20.
+        state["best"]["report"] = row
+        torch.save(state, latest)
+        torch.save(state["best"], best)
+        before = latest.read_bytes(), best.read_bytes()
+        with self.assertRaises(ValueError):
+            run(self.args(90000, 92000))
+        self.fit.assert_not_called()
+        self.assertEqual((latest.read_bytes(), best.read_bytes()), before)
+
+    def test_history_checks_each_horizon_and_each_validation(self):
+        run(self.args(until=180000))
+        state = torch.load(self.arm / "latest.pt", weights_only=True)
+        first, second = state["history"]
+        # The second validation cannot win. Its means still need to be exact,
+        # with equal cohort weights regardless of differing window counts.
+        for i, details in enumerate(second["cohorts"].values(), 1):
+            details.update(rmse=[i, i + 1, i + 2], windows=[i] * 3)
+        mean = (len(DEVELOPMENT) + 1) / 2
+        second.update(rmse=[mean, mean + 1, mean + 2], score=mean + 1)
+        self.assertEqual(validate_history(state, PLAN, 180000, DEVELOPMENT), first["update"])
+        second["rmse"].reverse()  # Unchanged scalar score.
+        with self.assertRaises(ValueError):
+            validate_history(state, PLAN, 180000, DEVELOPMENT)
+
+    def test_history_rejects_invalid_metrics(self):
+        run(self.args(until=90000))
+        original = torch.load(self.arm / "latest.pt", weights_only=True)
+        for key, value in (("score", True), ("alarm_bce", None), ("alarm_bce", [1., -1.]),
+                           ("rmse", [True] * 3), ("rmse", [1.] * 2), ("rmse", [10**400] * 3),
+                           ("rmse", [-1., 1., 3.]), ("rmse", [1., None, 1.]),
+                           ("rmse", [float("inf")] * 3), ("windows", [1., 2., 3.]),
+                           ("people", [2, 1, 1]), ("mae", [-1.] * 3)):
+            with self.subTest(key=key, value=value):
+                state = deepcopy(original)
+                row = state["history"][0]
+                if key in ("score", "alarm_bce"):
+                    row[key] = value
+                else:
+                    for details in row["cohorts"].values():
+                        details[key] = value
+                    if key == "rmse":
+                        row[key] = value
+                with self.assertRaises(ValueError):
+                    validate_history(state, PLAN, 90000, DEVELOPMENT)
 
     def test_reject_bad_resume(self):
         run(self.args(until=90000))
