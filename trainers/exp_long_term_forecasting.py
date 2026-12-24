@@ -992,6 +992,10 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             #for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(test_loader):
             batch_x_mark, batch_y_mark = None, None
             for i, (batch_x, batch_y_reconstruction, batch_y_forecast, metadata) in enumerate(test_loader):
+                n = batch_x.shape[0]
+                shape = (n, self.args.forecast_steps)
+                if batch_y_reconstruction.shape != batch_x.shape or batch_y_forecast.shape != shape:
+                    raise ValueError("Misaligned test histories or forecast targets")
                 batch_x = batch_x.float().to(self.device)
                 batch_y_forecast = batch_y_forecast.float().to(self.device)
                 batch_y_reconstruction = batch_y_reconstruction.float().to(self.device)
@@ -1019,7 +1023,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     reconstruction, outputs, mean, outputs_var, hyperglycemia, hypoglycemia = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark, return_variance=True, metadata=metadata)
                     #reconstruction, forecast, mean, variance, hyperglycemia, hypoglycemia = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark, return_variance=True, metadata=metadata)
 
-                f_dim = -1 if self.args.features == 'MS' else 0
+                if (reconstruction.shape[0] != n or
+                        any(head.shape != shape for head in (outputs, mean, outputs_var))):
+                    raise ValueError("Misaligned test model outputs")
                 batch_y = batch_y_forecast
                 outputs = outputs[:, -self.args.pred_len:]
                 mean = mean[:, -self.args.pred_len:]
@@ -1049,6 +1055,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 if self.hypo_calibrator is not None:
                     hypoglycemia = self.hypo_calibrator.calibrate(hypoglycemia)
                 
+                if any(p.shape not in ((n,), (n, 1)) for p in (hyperglycemia, hypoglycemia)):
+                    raise ValueError("Expected one test alarm probability per sample and head")
                 hyper_probs.extend(hyperglycemia.flatten())
                 hypo_probs.extend(hypoglycemia.flatten())
                 # Store pre-transform values
@@ -1062,29 +1070,27 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 batch_y_reconstruction = scaler_input.inverse_transform(batch_y_reconstruction.reshape(-1, batch_y_reconstruction.shape[-1])).reshape(batch_y_reconstruction.shape)
                 std = outputs_std * scaler.scale_[None, :] 
 
-                preds.append(pred[:,-self.args.forecast_steps:])
-                mean_preds.append(mean_pred[:,-self.args.forecast_steps:])
-                trues.append(true[:,-self.args.forecast_steps:])
-                stds.append(std[:,-self.args.forecast_steps:])
+                if any(a.shape != shape for a in (pred, mean_pred, true, std)):
+                    raise ValueError("Misaligned inverse-scaled test forecasts")
+                preds.append(pred)
+                mean_preds.append(mean_pred)
+                trues.append(true)
+                stds.append(std)
                 batch_y_reconstructions.append(batch_y_reconstruction)
 
-        preds = np.array(preds[:-1])
-        mean_preds = np.array(mean_preds[:-1])
-        trues = np.array(trues[:-1])
-        stds = np.array(stds[:-1])  # Convert stds to a numpy array
-        batch_y_reconstructions = np.array(batch_y_reconstructions[:-1])
-        #print('test shape:', preds.shape, trues.shape, stds.shape)  # Include stds shape in the print statement
-        # Check if trues is empty
-        if trues.size == 0:
-            print("Warning: 'trues' is empty. Skipping reshaping.")
-        else:
-            preds = preds.reshape(preds.shape[0] * preds.shape[1], preds.shape[2])
-            mean_preds = mean_preds.reshape(mean_preds.shape[0] * mean_preds.shape[1], mean_preds.shape[2])
-            trues = trues.reshape(trues.shape[0] * trues.shape[1], trues.shape[2])
-            stds = stds.reshape(stds.shape[0] * stds.shape[1], stds.shape[2])
-            batch_y_reconstructions = batch_y_reconstructions.reshape(-1, batch_y_reconstructions.shape[-2], batch_y_reconstructions.shape[-1])
-        hyper_probs = np.array(hyper_probs[:preds.shape[0]])
-        hypo_probs = np.array(hypo_probs[:preds.shape[0]])
+        # Preserve loader order, including an uneven final batch or a single sample.
+        if not preds:
+            empty = np.empty((0, self.args.forecast_steps, 1))
+            history = np.empty((0, self.args.seq_len - self.args.forecast_steps, self.args.n_features))
+            return empty, empty.copy(), empty.copy(), empty.copy(), np.empty(0), np.empty(0), history
+
+        preds = np.concatenate(preds, axis=0)
+        mean_preds = np.concatenate(mean_preds, axis=0)
+        trues = np.concatenate(trues, axis=0)
+        stds = np.concatenate(stds, axis=0)
+        batch_y_reconstructions = np.concatenate(batch_y_reconstructions, axis=0)
+        hyper_probs = np.asarray(hyper_probs)
+        hypo_probs = np.asarray(hypo_probs)
 
         return np.expand_dims(preds, axis=-1), np.expand_dims(trues, axis=-1), np.expand_dims(mean_preds, axis=-1), np.expand_dims(stds, axis=-1), hyper_probs, hypo_probs, batch_y_reconstructions
 
