@@ -124,6 +124,18 @@ class OuterForecastTests(unittest.TestCase):
             with self.subTest(issue=issue), self.assertRaises(ValueError):
                 _participant_stats(rows, stream)
 
+    def test_canonical_withhold(self):
+        for source in (series(), series("Glucobench_Broll", role="holdout")):
+            data = Windows([source], self.stats)
+            rows = adapter(data)
+            for value in (0, False, (), None, type("Custom", (list,), {})(), np.array([0]), [1]):
+                with self.subTest(partition=data.partition, kind=type(value)):
+                    data.withhold = value
+                    with self.assertRaises(ValueError):
+                        adapter(data)
+                    with self.assertRaises(ValueError):
+                        rows._check()
+
     def test_reject_invalid_windows(self):
         for group in ([series(), series()], [series("unknown")], [series(visit="training")],
                       [series(role="validation")], [series(), series("Glucobench_Broll")],

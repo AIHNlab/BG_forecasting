@@ -43,7 +43,8 @@ class _OuterRows:
     def _check(self):
         data = self.data
         _require(self.partition in ("test", "holdout") and type(data) is Windows
-                 and data.partition == self.partition and not data.augment and not data.withhold
+                 and data.partition == self.partition and not data.augment
+                 and type(data.withhold) is list and not data.withhold
                  and type(self.settings) is Settings and self.settings.target_seconds == 120
                  and data.cfg == self.settings)
         allowed = HOLDOUT if self.partition == "holdout" else DEVELOPMENT

@@ -78,6 +78,25 @@ class VerifiedTests(unittest.TestCase):
                 np.testing.assert_equal(val[0][field], pair[1][0][field])
             reverify_validation(val, result.validation_digest)
 
+    def test_canonical_withhold(self):
+        result = self.read()
+        val = result.validation
+        self.assertIs(type(val.withhold), list)
+        reverify_validation(val, result.validation_digest)
+        original = val[0]["x"].copy()
+        val.withhold = 0
+        self.assertFalse(np.array_equal(original, val[0]["x"]))
+        for value in (0, False, (), None, type("Custom", (list,), {})(), np.array([0]), [1]):
+            with self.subTest(kind=type(value)), self.assertRaises(ValueError):
+                val.withhold = value
+                reverify_validation(val, result.validation_digest)
+
+        self.train.withhold = 0
+        self.assertEqual(input_digest(self.train, self.val), self.kw["inputs"])
+        with patch("trainers.verified_validation.datasets",
+                   return_value={"train": self.train, "validation": self.val}), self.assertRaises(ValueError):
+            self.read()
+
     def test_pins_and_counts(self):
         for field in ("archive_sha256", "inputs", "split", "scaler_sha256"):
             for wrong in ("f"*64, "A"*64, "0"*63, None):
