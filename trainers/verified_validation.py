@@ -77,8 +77,10 @@ def _series_ok(s, role, cfg):
 
 def _validation_digest(data):
     # Extend the checkpoint input digest without changing its historical format.
+    # Windows uses withhold as a NumPy index. Even falsey 0 selects the glucose channel.
     _require(type(data) is Windows and data.partition == "validation" and not data.augment
-             and not data.withhold and validation_scenario(data) is None
+             and type(data.withhold) is list and not data.withhold
+             and validation_scenario(data) is None
              and data.cfg in (Settings(), replace(Settings(), mask_probability=0.))
              and {s.cohort for s in data.series} == DEVELOPMENT
              and all(_series_ok(s, "validation", data.cfg) and len(s.origins) for s in data.series))
@@ -123,7 +125,8 @@ def read_verified_validation(path, *, archive_sha256, split, inputs, scaler_sha2
         _require(all(_series_ok(s, role, cfg) for s in group))
     data = datasets(blocks)
     train, val = data["train"], data["validation"]
-    _require(train.cfg == val.cfg == cfg and train.augment and not train.withhold
+    _require(train.cfg == val.cfg == cfg and train.augment
+             and type(train.withhold) is list and not train.withhold
              and train.stats is val.stats and _scaler(train.stats) == scaler_sha256)
     for role, count in (("train", train_windows), ("validation", validation_windows)):
         _require(len(data[role]) == count == sum(len(s.origins) for s in blocks[role]))
