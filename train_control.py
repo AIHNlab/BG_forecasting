@@ -63,6 +63,9 @@ def run(argv):
     parser.add_argument("--mode", choices=("full", "cgm", "none"), required=True)
     parser.add_argument("--alarms", choices=("on", "off"), required=True)
     parser.add_argument("--seed", type=int, choices=(42, 43, 44), required=True)
+    parser.add_argument("--local-pair", action="store_true",
+                        help="Use one RTX 2060 SUPER outside Slurm for full or cgm with seed 44, "
+                             "alarms on and no ablation")
     parser.add_argument("--pack", type=Path, required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--input-digest", required=True)
@@ -70,6 +73,10 @@ def run(argv):
     parser.add_argument("--until", type=int, required=True)
     parser.add_argument("--start", type=int, required=True)
     a = parser.parse_args(argv)
+    if a.local_pair:
+        require(a.mode in ("full", "cgm") and a.seed == 44 and a.alarms == "on" and a.ablation == "none")
+        require(not any(k.startswith(("SLURM_", "SLURMD_", "SBATCH_", "SRUN_", "SALLOC_"))
+                        for k in os.environ))
     plan = control_plan(a.mode, a.alarms, a.seed, a.ablation)
     require(0 <= a.start < a.until <= 1_662_500)
     require(all(re.fullmatch("[a-f0-9]{64}", v) for v in (a.digest, a.input_digest)))
@@ -103,7 +110,10 @@ def run(argv):
     require(package == _package_identity())
     require(torch.cuda.is_available() and torch.cuda.device_count() == 1)
     gpu = torch.cuda.get_device_name(0)
-    require(gpu == "NVIDIA GeForce RTX 4090" or re.search(r"\bH100\b", gpu))
+    if a.local_pair:
+        require(gpu == "NVIDIA GeForce RTX 2060 SUPER")
+    else:
+        require(gpu == "NVIDIA GeForce RTX 4090" or re.search(r"\bH100\b", gpu))
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.deterministic = True

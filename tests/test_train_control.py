@@ -135,6 +135,65 @@ class ControlCLITests(unittest.TestCase):
                     self.assertEqual(result["validations"], 1)
         self.assertEqual(self.fit.call_count, 16)
 
+    @patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": ""}, clear=True)
+    def test_local_pair_resume_and_device_identity(self):
+        local = "NVIDIA GeForce RTX 2060 SUPER"
+        for mode in ("full", "cgm"):
+            self.arm = self.root / "arms" / f"{mode}-on-s44"
+            self.device.return_value = local
+            run(self.args(0, 83129, mode, seed=44) + ["--local-pair"])
+            result = run(self.args(83129, 166258, mode, seed=44) + ["--local-pair", "--ablation=none"])
+            self.assertEqual(result, dict(architecture="native", mode=mode, alarms="on", seed=44,
+                                          ablation="none", start=83129, update=166258, validations=2,
+                                          train_windows=288, validation_windows=288))
+            self.assertEqual(self.fit.call_count, 2)
+            self.fit.reset_mock()
+            self.device.return_value = "NVIDIA H100 80GB HBM3"
+            with self.assertRaises(ValueError):
+                run(self.args(166258, 166259, mode, seed=44))
+            self.fit.assert_not_called()
+
+    @patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": ""}, clear=True)
+    def test_local_pair_requires_opt_in_exact_device_and_local_environment(self):
+        self.arm = self.root / "arms/full-on-s44"
+        args = self.args(0, 83129, seed=44)
+        local = "NVIDIA GeForce RTX 2060 SUPER"
+        self.device.return_value = local
+        with self.assertRaises(ValueError):
+            run(args)
+        for key in ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURMD_NODENAME", "SBATCH_ACCOUNT", "SRUN_DEBUG"):
+            with self.subTest(key=key), patch.dict("os.environ", {key: "1"}), self.assertRaises(ValueError):
+                run(args + ["--local-pair"])
+        for count, name in ((0, local), (2, local), (1, local + " "), (1, "NVIDIA GeForce RTX 2060"),
+                            (1, "NVIDIA GeForce RTX 4090"), (1, "NVIDIA H100 80GB HBM3")):
+            self.count.return_value, self.device.return_value = count, name
+            with self.subTest(count=count, name=name), self.assertRaises(ValueError):
+                run(args + ["--local-pair"])
+        self.fit.assert_not_called()
+        run(args)
+        self.fit.reset_mock()
+        self.device.return_value = local
+        with self.assertRaises(ValueError):
+            run(self.args(83129, 83130, seed=44) + ["--local-pair"])
+        self.fit.assert_not_called()
+
+    @patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": ""}, clear=True)
+    def test_local_pair_rejects_other_arms_and_malformed_options(self):
+        self.device.return_value = "NVIDIA GeForce RTX 2060 SUPER"
+        for mode, alarms, seed, suffix in (("full", "on", 43, ""), ("cgm", "on", 42, ""),
+                                           ("none", "on", 44, ""), ("cgm", "off", 44, ""),
+                                           ("full", "on", 44, "-no_metadata")):
+            self.arm = self.root / "arms" / f"{mode}-{alarms}-s{seed}{suffix}"
+            flags = ["--ablation", suffix[1:]] if suffix else []
+            with self.subTest(arm=self.arm.name), self.assertRaises(ValueError):
+                run(self.args(0, 1, mode, alarms, seed) + flags + ["--local-pair"])
+        self.arm = self.root / "arms/full-on-s44"
+        for flags in (["--local-p"], ["--local-pair="], ["--local-pair=1"], ["--local-pair", "false"],
+                      ["--local-pair", "--local-pair"], ["--seed=44", "--local-pair"]):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run(self.args(0, 1, seed=44) + flags)
+        self.fit.assert_not_called()
+
     def test_ablation_identity_and_resume(self):
         from trainers.native import _ABLATIONS
         run(self.args(0, 1) + ["--ablation", "none"])
