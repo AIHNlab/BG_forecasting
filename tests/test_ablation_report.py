@@ -1,15 +1,20 @@
 """Synthetic frozen receipts on both complete outer populations."""
 from dataclasses import asdict, replace
 import json
+import math
 import unittest
 from unittest.mock import patch
 
+import torch
+from torch.utils.data import DataLoader
+
 import test_verified_forecasts as fixtures
 from data.windows import Settings
-from trainers.ablation_report import AblationDesign, _paired, ablation_report
+from trainers.ablation_report import AblationDesign, _paired, ablation_report, metadata_effect_report
 from trainers.native import Plan
 from trainers.native_pilot import PLAN
 from trainers.outer_chronos import full_prediction_digest
+from trainers.outer_forecasts import _participant_stats
 from trainers.verified_forecasts import ForecastPopulation
 
 
@@ -256,3 +261,122 @@ class AblationTests(unittest.TestCase):
             reject(replace(ctl, binding=binding, prediction_sha256=binding.digest()), repin=True)
         with patch.object(p.rows.data, "scenario", "no_bolus", create=True):
             reject(ctl)
+
+    def metadata_args(self, ref=PLAN, ablation="no_metadata"):
+        d = replace(self.design, reference_plan=ref, control_plan=replace(ref, ablation=ablation))
+        data = self.pair(d)
+        return dict(purpose="outer_frozen", design=d, expected_design_sha256=d.digest(),
+                    prediction_pins=self.receipts(data), **data)
+
+    @staticmethod
+    def varied_test_points(pop, arm):
+        # At 30 minutes Ohio pools 36 + 35 windows for one person and 4
+        # for another. Other temporal cohorts each have a single person.
+        levels = {"Ohio2018": (-3., 1.), "Ohio2020": (4., -3.),
+                  "Tidepool_SAP100": (8., 10.), "Tidepool_HCL150": (1., 0.)}
+        control = int(arm == "control")
+        pairs = []
+        for batch in DataLoader(pop.rows, batch_size=32):
+            pred = torch.nan_to_num(batch["future"]) + (1. + control)
+            for i, (source, person) in enumerate(zip(batch["dataset"], batch["person"])):
+                if source in levels:
+                    offsets = levels[source] if person == "private-a" else (7., 6.)
+                    pred[i, 5] = batch["future"][i, 5].nan_to_num() + offsets[control]
+                    if control:
+                        pred[i, 23] = batch["future"][i, 23].nan_to_num()
+            pairs.append((batch, pred))
+        point = pop.points[arm]
+        y = torch.cat([pred for _, pred in pairs]).numpy()
+        y.flags.writeable = False
+        digest = full_prediction_digest(y, expected_inputs=point.binding.outer_inputs)
+        binding = replace(point.binding, array_sha256=digest)
+        return replace(point, participants=tuple(_participant_stats(pop.rows, pairs)),
+                       predictions=y, binding=binding, prediction_sha256=binding.digest())
+
+    def test_metadata_ratios_after_aggregation_and_unchanged_paired_difference(self):
+        args = self.metadata_args()
+        pop = args["test"]
+        points = {key: self.varied_test_points(pop, key) for key in pop.points}
+        args["test"] = replace(pop, points=points)
+        args["prediction_pins"]["test"] = {k: v.prediction_sha256 for k, v in points.items()}
+        with patch("trainers.ablation_report.compare", side_effect=AssertionError):
+            report = metadata_effect_report(**args)
+        text = json.dumps(report, allow_nan=False)
+        for field in ("private-", self.design.split, "origin_fingerprint", "holm", "p_value", "ci95"):
+            self.assertNotIn(field, text)
+        settings = report["settings"]
+        self.assertEqual(set(settings), {"temporal", "participant", "holdout"})
+        temporal = settings["temporal"]
+        ohio = temporal["cohorts"]["Ohio"]
+        self.assertEqual([(r["people"], r["windows"]) for r in ohio.values()],
+                         [(2, 75), (1, 59), (1, 35)])
+        cell = temporal["macro"]["30"]
+        self.assertEqual((cell["people"], cell["windows"]), (4, 145))
+        errors = dict(rmse=(math.sqrt((36*9 + 35*16) / 71) + 7) / 2,
+                      mae=((36*3 + 35*4) / 71 + 7) / 2)
+        controls = dict(rmse=(math.sqrt((36 + 35*9) / 71) + 6) / 2,
+                        mae=((36 + 35*3) / 71 + 6) / 2)
+        cohorts = temporal["cohorts"]
+        for metric, error in errors.items():
+            control = controls[metric]
+            self.assertAlmostEqual(ohio["30"]["with_metadata"][metric], error)
+            self.assertAlmostEqual(ohio["30"]["without_metadata"][metric], control)
+            reduction = ohio["30"]["reduction_percent"][metric]
+            self.assertAlmostEqual(reduction, 100 * (control - error) / control)
+            self.assertLess(reduction, 0)
+            self.assertEqual(cohorts["Tidepool_SAP100"]["30"]["reduction_percent"][metric], 20.)
+            self.assertIsNone(cohorts["Tidepool_HCL150"]["30"]["reduction_percent"][metric])
+            a, b = (error + 8 + 1) / 3, (control + 10 + 0) / 3
+            self.assertAlmostEqual(cell["with_metadata"][metric], a)
+            self.assertAlmostEqual(cell["without_metadata"][metric], b)
+            self.assertAlmostEqual(cell["reduction_percent"][metric], 100 * (b - a) / b)
+            self.assertIsNone(temporal["macro"]["120"]["reduction_percent"][metric])
+            for name in ("participant", "holdout"):
+                for h in ("30", "60", "120"):
+                    self.assertEqual(settings[name]["macro"][h]["reduction_percent"][metric], 50.)
+        original = ablation_report(**args)
+        for name, setting in settings.items():
+            for h, row in setting["macro"].items():
+                delta = row["with_metadata"]["rmse"] - row["without_metadata"]["rmse"]
+                self.assertAlmostEqual(original["settings"][name]["macro"][h]["difference"], delta)
+
+    def test_metadata_requires_prespecified_recipe_and_matched_validation(self):
+        args = self.metadata_args(replace(PLAN, mode="cgm"))
+        self.assertEqual(metadata_effect_report(**args)["reconstruction"], "cgm")
+        for bad in (self.metadata_args(replace(PLAN, mode="none")),
+                    self.metadata_args(replace(PLAN, optimize_alarms=False)),
+                    self.metadata_args(replace(PLAN, seed=43)),
+                    self.metadata_args(ablation="no_diagnosis_treatment"),
+                    self.metadata_args(ablation="context_1d")):
+            with self.assertRaises(ValueError):
+                metadata_effect_report(**bad)
+        d = args["design"]
+        with self.assertRaises(ValueError):
+            replace(d, control=replace(d.control, validation_digest="8"*64)).digest()
+
+    def test_metadata_rejects_swaps_stale_support_and_reassigned_receipts(self):
+        args = self.metadata_args()
+        d = args["design"]
+        changed = replace(d, holdout=replace(d.holdout, support_sha256="0"*64))
+        pins = args["prediction_pins"]
+        for edit in (dict(purpose="validation_frozen"), dict(expected_design_sha256="0"*64),
+                     dict(design=changed, expected_design_sha256=changed.digest()),
+                     dict(holdout=args["test"]), dict(prediction_pins={}),
+                     dict(prediction_pins=pins | {"holdout": pins["test"]})):
+            with self.assertRaises(ValueError):
+                metadata_effect_report(**(args | edit))
+        pop = args["holdout"]
+        ref, ctl = pop.points["reference"], pop.points["control"]
+        diagnosis = self.metadata_args(ablation="no_diagnosis_treatment")["holdout"].points["control"]
+        swapped = dict(reference=ctl, control=ref)
+        modified = [swapped, dict(reference=ref, control=diagnosis),
+                    dict(reference=ref, control=replace(ctl, participants=ctl.participants[:-1]))]
+        for edit in (dict(validation_digest="8"*64), dict(batch_size=16), dict(package_sha256="0"*64)):
+            binding = replace(ctl.binding, **edit)
+            bad = replace(ctl, binding=binding, prediction_sha256=binding.digest())
+            modified.append(dict(reference=ref, control=bad))
+        for points in modified:
+            pop = replace(pop, points=points)
+            pins = self.receipts(dict(test=args["test"], holdout=pop))
+            with self.assertRaises(ValueError):
+                metadata_effect_report(**(args | dict(holdout=pop, prediction_pins=pins)))

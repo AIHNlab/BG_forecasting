@@ -1,4 +1,4 @@
-"""Descriptive paired RMSE for one prespecified native training contrast.
+"""Descriptive paired errors for one prespecified native training contrast.
 
 Freeze AblationDesign.digest() independently before inference. Authenticate
 both source packages (including equivalence outside the named change), data
@@ -6,9 +6,11 @@ and runtime upstream. Retain the four predict_frozen_points receipts at
 inference. Never derive expected pins from the submitted objects. No scoring
 of alarms, perturbed inputs, model selection or confirmatory testing.
 """
+from collections import defaultdict
 from dataclasses import asdict, dataclass, fields, replace
 from hashlib import sha256
 import json
+import math
 
 import numpy as np
 
@@ -20,7 +22,7 @@ from trainers.native_pilot import PLAN
 from trainers.native_run import input_digest
 from trainers.outer_family import outer_support_pin
 from trainers.outer_forecasts import _OuterRows
-from trainers.paired_rmse import compare
+from trainers.paired_rmse import HORIZONS, _index, compare
 from trainers.verified_forecasts import (ForecastPopulation, PopulationPin, SelectionPin,
                                          _positive, _recount, _sha)
 from trainers.verified_validation import _scaler
@@ -100,7 +102,7 @@ class AblationDesign:
         return sha256(b"native-ablation-design-v1\0" + raw.encode()).hexdigest()
 
 
-def _paired(role, population, design, pins):
+def _paired_recount(role, population, design, pins):
     _require(type(population) is ForecastPopulation and type(population.rows) is _OuterRows)
     rows, points = population.rows, population.points
     pop = getattr(design, role)
@@ -131,17 +133,25 @@ def _paired(role, population, design, pins):
     _require(points["reference"].binding.device == points["control"].binding.device)
     # _recount selects 24-column neural indexing by label. These internal
     # aliases only select columns 5/11/23 after both plan identities pass.
-    stats, _ = _recount(ForecastPopulation(rows, {"primary": points["reference"],
-                                                 "matched": points["control"]}))
+    return _recount(ForecastPopulation(rows, {"primary": points["reference"],
+                                              "matched": points["control"]}))
+
+
+def _paired(role, population, design, pins):
+    stats, _ = _paired_recount(role, population, design, pins)
     return stats["primary"], stats["matched"]
 
 
-def ablation_report(*, purpose, design, expected_design_sha256, prediction_pins, test, holdout):
-    """Both ForecastPopulation.points and each role's pins use reference/control."""
+def _verify_design(purpose, design, expected_design_sha256, prediction_pins):
     _sha(expected_design_sha256)
     _require(purpose == "outer_frozen" and type(design) is AblationDesign
              and design.digest() == expected_design_sha256 and type(prediction_pins) is dict
              and set(prediction_pins) == {"test", "holdout"})
+
+
+def ablation_report(*, purpose, design, expected_design_sha256, prediction_pins, test, holdout):
+    """Both ForecastPopulation.points and each role's pins use reference/control."""
+    _verify_design(purpose, design, expected_design_sha256, prediction_pins)
     groups = {role: _paired(role, pop, design, prediction_pins[role])
               for role, pop in (("test", test), ("holdout", holdout))}
     settings = {}
@@ -162,3 +172,67 @@ def ablation_report(*, purpose, design, expected_design_sha256, prediction_pins,
             "The joint effect of reconstruction and alarm supervision cannot identify "
             "the contribution of either loss separately.")
     return report
+
+
+def _metadata_cell(people, windows, reference, control):
+    reduction = {k: None if v == 0 else 100 * (v - reference[k]) / v for k, v in control.items()}
+    return dict(people=people, windows=windows, with_metadata=reference,
+                without_metadata=control, reduction_percent=reduction)
+
+
+def _metadata_cohorts(stats, deviations):
+    left, right = _index(stats["primary"]), _index(stats["matched"])
+    _require(left.keys() == right.keys())
+    groups = defaultdict(list)
+    for key in left:
+        _require(left[key][:2] == right[key][:2])
+        name, _, h = key
+        groups[name, h].append(key)
+
+    def errors(keys, index, values):
+        _require(len(values) == len(keys))
+        return dict(rmse=math.fsum(index[k][2] for k in keys) / len(keys),
+                    mae=math.fsum(values) / len(keys))
+
+    cohorts = {}
+    for (name, h), keys in groups.items():
+        cohorts.setdefault(name, {})[str(h)] = _metadata_cell(
+            len(keys), sum(left[k][0] for k in keys),
+            errors(keys, left, deviations["primary", name, h]),
+            errors(keys, right, deviations["matched", name, h]))
+    return cohorts
+
+
+def _metadata_macro(cells):
+    def aggregate(arm):
+        return {metric: math.fsum(c[arm][metric] for c in cells) / len(cells)
+                for metric in ("rmse", "mae")}
+
+    return _metadata_cell(sum(c["people"] for c in cells), sum(c["windows"] for c in cells),
+                          aggregate("with_metadata"), aggregate("without_metadata"))
+
+
+def metadata_effect_report(*, purpose, design, expected_design_sha256, prediction_pins, test, holdout):
+    """Compare the original seed-42 native fit with its retrained no_metadata control.
+
+    Supply the same independent pins and reference/control roles as ablation_report.
+    For each horizon pool visits within people, average people within cohorts,
+    then average cohorts equally within each setting. Positive percentages favor
+    metadata. An exactly zero aggregate control error gives an undefined reduction.
+    Setting counts sum matched cohort-specific people and measured windows.
+    """
+    _verify_design(purpose, design, expected_design_sha256, prediction_pins)
+    ref = design.reference_plan
+    _require(ref in (PLAN, replace(PLAN, mode="cgm"))
+             and design.control_plan == replace(ref, ablation="no_metadata"))
+    groups = {role: _metadata_cohorts(*_paired_recount(role, pop, design, prediction_pins[role]))
+              for role, pop in (("test", test), ("holdout", holdout))}
+    settings = {}
+    for setting, names in SETTINGS:
+        group = groups["holdout" if setting == "holdout" else "test"]
+        cohorts = {name: group[name] for name in names}
+        macro = {str(h): _metadata_macro([c[str(h)] for c in cohorts.values()]) for h in HORIZONS}
+        settings[setting] = dict(cohorts=cohorts, macro=macro)
+    return dict(units="mg/dL", training_seed=ref.seed, reconstruction=ref.mode,
+                change="no_metadata", horizons_minutes=list(HORIZONS), settings=settings,
+                reduction_formula="100 * (without_metadata - with_metadata) / without_metadata")
