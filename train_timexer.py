@@ -31,6 +31,8 @@ def _args(argv):
 
     parser = LauncherParser()
     parser.add_argument("--architecture", choices=("timexer",), required=True)
+    parser.add_argument("--local-timexer", action="store_true",
+                        help="Explicit single-device run outside Slurm on an RTX 2060 SUPER")
     parser.add_argument("--pack", type=Path, required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--input-digest", required=True)
@@ -195,6 +197,37 @@ def _segment(a, train, val, plan, expected, *, device):
 def _launch(a):
     from trainers.stage_c import matched_launch
 
+    entry = Path(__file__).absolute()
+    source = entry.parent
+    require(source.name == "source" and entry.resolve() == entry and Path.cwd() == source)
+    require((source / "architectures/timexer.py").is_file())
+    scratch = Path(os.environ.get("TMPDIR", ""))
+    require(scratch.is_absolute() and scratch.resolve() == scratch
+            and re.fullmatch(r"timexer\.[A-Za-z0-9]{10}", scratch.name)
+            and not scratch.is_relative_to(source.parent) and not source.parent.is_relative_to(scratch))
+    _private(scratch)
+    require(a.pack.resolve() == a.pack and not a.pack.is_relative_to(scratch)
+            and not a.pack.is_relative_to(source))
+    if a.local_timexer:
+        require(not any(k.startswith(("SLURM_", "SLURMD_", "SBATCH_", "SRUN_", "SALLOC_"))
+                        for k in os.environ))
+        require(os.environ.get("CUDA_VISIBLE_DEVICES") == "0")
+        from trainers.stage_c import verify_source
+        from trainers.native import _package_identity
+        import torch
+
+        root = source.parent
+        archive = root / "INPUT_SHA256"
+        require(archive.is_file() and not archive.is_symlink()
+                and archive.read_text(encoding="ascii").strip() == a.pack_sha256)
+        require(verify_source(root, root / "SHA256SUMS", entry.name)
+                == a.package_sha256 == _package_identity())
+        require(torch.cuda.is_available() and torch.cuda.device_count() == 1
+                and torch.cuda.get_device_name(0) == "NVIDIA GeForce RTX 2060 SUPER")
+        return root
+
+    require(str(source.parent) == os.environ.get("SLURM_SUBMIT_DIR")
+            and scratch.parent == Path(os.environ.get("SLURM_TMPDIR") or "/tmp"))
     # Check the effective allocation, including GPUs hidden by a visibility mask.
     allocation = dict(SLURM_JOB_ACCOUNT="gratis", SLURM_JOB_QOS="job_gratis",
                       SLURM_JOB_PARTITION="gpu", SLURM_JOB_NUM_NODES="1", SLURM_NTASKS="1",
@@ -205,17 +238,6 @@ def _launch(a):
     for key in ("CUDA_VISIBLE_DEVICES", "SLURM_JOB_GPUS", "SLURM_STEP_GPUS"):
         if key == "CUDA_VISIBLE_DEVICES" or key in os.environ:
             require(re.fullmatch(r"[0-9]+|GPU-[0-9A-Fa-f-]+", os.environ.get(key, "")))
-    source = Path(__file__).resolve().parent
-    require(str(source.parent) == os.environ.get("SLURM_SUBMIT_DIR") and Path.cwd() == source)
-    require((source / "architectures/timexer.py").is_file())
-    scratch = Path(os.environ.get("TMPDIR", ""))
-    require(scratch.is_absolute() and scratch.resolve() == scratch
-            and re.fullmatch(r"timexer\.[A-Za-z0-9]{10}", scratch.name)
-            and scratch.parent == Path(os.environ.get("SLURM_TMPDIR") or "/tmp")
-            and not scratch.is_relative_to(source.parent) and not source.parent.is_relative_to(scratch))
-    _private(scratch)
-    require(a.pack.resolve() == a.pack and not a.pack.is_relative_to(scratch)
-            and not a.pack.is_relative_to(source))
     # The shared route verifies the job ID, actual single visible H100 and source manifest.
     a.local_lstm = False
     root, package, archive, _ = matched_launch(__file__, a)

@@ -83,6 +83,38 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(context.stop)
         return context.start()
 
+    def test_local_requires_opt_in_and_isolated_device(self):
+        local = self.argv + ["--local-timexer"]
+        self.gpu.return_value = "NVIDIA GeForce RTX 2060 SUPER"
+        with self.assertRaises(ValueError):
+            tx.run(local)
+        with patch.dict(os.environ, clear=True, CUDA_VISIBLE_DEVICES="0", TMPDIR=os.environ["TMPDIR"]):
+            with self.assertRaises(ValueError):
+                tx.run(self.argv)
+            for key, value in (("SLURM_JOB_ID", ""), ("SLURMD_NODENAME", "node"),
+                               ("SBATCH_QOS", "x"), ("SRUN_CPUS_PER_TASK", "1"),
+                               ("SALLOC_ACCOUNT", "x"), ("CUDA_VISIBLE_DEVICES", "0,1"),
+                               ("CUDA_VISIBLE_DEVICES", "1"), ("TMPDIR", str(self.root))):
+                with self.subTest(key=key), patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
+                    tx.run(local)
+            for count, name in ((0, ""), (2, self.gpu.return_value), (1, "NVIDIA H100")):
+                with patch("torch.cuda.device_count", return_value=count), \
+                     patch("torch.cuda.get_device_name", return_value=name), self.assertRaises(ValueError):
+                    tx.run(local)
+            for flag in ("--pack-sha256", "--package-sha256"):
+                wrong = local.copy()
+                wrong[wrong.index(flag) + 1] = "0" * 64
+                with self.assertRaises(ValueError):
+                    tx.run(wrong)
+            self.development.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "launch accepted"):
+                tx.run(local)
+            self.development.assert_called_once()
+            (self.root / "source/architectures/timexer.py").write_text("changed")
+            with self.assertRaises(ValueError):
+                tx.run(local)
+            self.development.assert_called_once()
+
     def test_effective_allocation_and_paths_before_data(self):
         for key, value in (("SLURM_JOB_ID", "0"), ("SLURM_ARRAY_JOB_ID", "8"),
                            ("SLURM_ARRAY_TASK_ID", "0"), ("SLURM_RESTART_COUNT", "1"),

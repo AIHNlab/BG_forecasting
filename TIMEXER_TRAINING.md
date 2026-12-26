@@ -47,6 +47,20 @@ device may be visible and the CLI checks that it is an H100. Both paths
 reject restarts. Keep scratch outside the package and supply the canonical
 pack path outside both scratch and `source/`.
 
+## Local first cycle
+
+Outside Slurm, run `python -B -m train_timexer` from the staged `source/`
+directory with `--local-timexer --architecture timexer`. Use the same
+`--pack`, `--digest`, `--input-digest`, `--package-sha256`, `--pack-sha256`,
+`--start`, `--until`, `--output` and continuation-only `--resume-sha256` values
+as for scheduled training. Set `CUDA_VISIBLE_DEVICES=0` for a single
+RTX 2060 SUPER. The process rejects Slurm environment variables.
+Create private `arms/` and `arms/.timexer.lock/` directories under the
+package root. Use a separate owner-only `TMPDIR` created with
+`mktemp -d /tmp/timexer.XXXXXXXXXX` and set `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+The two routes share the same development split, training schedule, output
+reservation and snapshot checks. Keep a run on its original device and build.
+
 ## Checkpoint handoff
 
 The wrapper writes private bounds and a result under a unique attempt. A
